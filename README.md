@@ -3,9 +3,9 @@
 Self-hosted coding agent sessions over MCP, for PCP: [opencode](https://github.com/anomalyco/opencode)
 (pinned, 2.7.0) runs beside this server in one container, with the models of
 any OpenAI-compatible gateway: ORQ, LiteLLM, OpenRouter, or your own Ollama or
-vLLM. It serves the same MCP tools as
-[claude-sessions-mcp](https://github.com/kaperkunde/claude-sessions-mcp), so
-whatever drives Claude Code sessions (PCP, Kaido) drives these the same way.
+vLLM. It serves the same MCP tools as the other providers of the same
+protocol, so whatever drives their sessions (PCP, Kaido) drives these the same
+way.
 It is a provider of the Agent Sessions protocol (`agent-sessions/0`, ACP and
 Kaperkunde's extension) through
 [`@kaperkunde/agent-sessions`](https://github.com/kaperkunde/common-public/tree/main/packages/agent-sessions):
@@ -33,8 +33,8 @@ PCP ──MCP──▶ :8080 this server (uid 10001)
 
 ## Tools
 
-20 tools: 9 read, 10 write, 1 destructive, the package's (named as
-claude-sessions-mcp's). Where opencode differs, the tool's description says so
+20 tools: 9 read, 10 write, 1 destructive, the package's (named as every
+provider's). Where opencode differs, the tool's description says so
 (the backend's `notes`).
 
 | Tool                                                               | Tier        |

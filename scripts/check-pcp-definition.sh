@@ -5,10 +5,7 @@
 #                                    installed and its Prisma client made>
 #
 # The check (scripts/pcp-check/service-document.test.ts) is copied into the
-# checkout for the run and removed after it, whatever happens. Until the
-# first image is published, the document's digest is a placeholder PCP
-# refuses on purpose; the check then reads a copy with a digest of zeros in
-# its place, and says so.
+# checkout for the run and removed after it, whatever happens.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")/.." && pwd)"
@@ -23,13 +20,7 @@ check="$pcp/lib/ocs-check-$$"
 trap 'rm -rf "$work" "$check"' EXIT
 
 yaml="$work/pcp-service.yaml"
-if grep -q 'sha256:PENDING_FIRST_PUBLISH' "$here/docs/pcp-service.yaml"; then
-  echo "note: the image digest is still a placeholder; checking with sha256:000…" >&2
-  sed 's/sha256:PENDING_FIRST_PUBLISH/sha256:0000000000000000000000000000000000000000000000000000000000000000/' \
-    "$here/docs/pcp-service.yaml" >"$yaml"
-else
-  cp "$here/docs/pcp-service.yaml" "$yaml"
-fi
+cp "$here/docs/pcp-service.yaml" "$yaml"
 
 mkdir "$check"
 cp "$here/scripts/pcp-check/service-document.test.ts" "$check/"
