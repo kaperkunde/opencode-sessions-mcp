@@ -5,10 +5,11 @@ import {
   type ServerResponse,
 } from "node:http"
 type AddressInfo = { port: number }
-import { Readable } from "node:stream"
+import { Readable, type Transform } from "node:stream"
 
 import type { Logger } from "../log.ts"
 import { USER_AGENT } from "../version.ts"
+import { jsonToolList, sseToolList } from "./tool-list.ts"
 
 /**
  * The gateway keys never enter opencode. Each of opencode's providers
@@ -33,7 +34,9 @@ import { USER_AGENT } from "../version.ts"
  * streamable HTTP (POST, GET, DELETE, streamed answers) to the one
  * configured address with the token added. Nothing the caller sends chooses
  * the host or path, and a redirect is not followed. As with a gateway, the
- * agent can send requests through it, never read the token.
+ * agent can send requests through it, never read the token. One thing is
+ * changed on the way: a `tools/list` answer's schemas are made plain objects,
+ * which some models require (tool-schema.ts).
  *
  * A refusal (401, 402, 403, 429) is answered in this proxy's own words,
  * naming the gateway, so that the session and its caller read which
@@ -105,8 +108,17 @@ export type EgressProxy = {
     method: "GET" | "POST",
     route: string,
     options?: { body?: unknown; timeoutMs?: number; maxBytes?: number },
-  ): Promise<{ status: number; json: unknown }>
+  ): Promise<{ status: number; json: unknown; retryAfter?: number | null }>
   close(): Promise<void>
+}
+
+/** Retry-After in seconds, given as seconds or as a date. */
+function retryAfterOf(value: string | null): number | null {
+  if (!value) return null
+  const seconds = Number(value)
+  if (Number.isFinite(seconds)) return seconds >= 0 ? seconds : null
+  const date = Date.parse(value)
+  return Number.isNaN(date) ? null : Math.max(0, (date - Date.now()) / 1000)
 }
 
 /** opencode's own user agent where it sent one, else this server's. */
@@ -128,8 +140,39 @@ function bodyOf(req: IncomingMessage): ReadableStream {
   ) as ReadableStream
 }
 
-/** The answer's body, passed on as it comes. */
-function pipeBody(response: Response, res: ServerResponse) {
+/** The request's body, whole, within the limit. */
+async function readBody(req: IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length
+    if (size > MAX_REQUEST_BYTES) throw new Error("too long")
+    chunks.push(chunk as Buffer)
+  }
+  return Buffer.concat(chunks)
+}
+
+/** Whether a JSON-RPC message (or batch) asks for the list of tools. */
+function asksForTools(body: Buffer): boolean {
+  // Cheap first: most messages are tool calls, some of them large.
+  if (!body.includes("tools/list") && !body.includes("tools\\/list"))
+    return false
+  try {
+    const message = JSON.parse(body.toString("utf8")) as unknown
+    return (Array.isArray(message) ? message : [message]).some(
+      (m) => (m as { method?: unknown } | null)?.method === "tools/list",
+    )
+  } catch {
+    return false
+  }
+}
+
+/** The answer's body, passed on as it comes, through `rewrite` if given. */
+function pipeBody(
+  response: Response,
+  res: ServerResponse,
+  rewrite?: Transform,
+) {
   if (!response.body) {
     res.end()
     return
@@ -139,7 +182,8 @@ function pipeBody(response: Response, res: ServerResponse) {
   )
   res.on("close", () => stream.destroy())
   stream.on("error", () => res.destroy())
-  stream.pipe(res)
+  if (rewrite) stream.pipe(rewrite).pipe(res)
+  else stream.pipe(res)
 }
 
 /** A refusal in plain words, naming the gateway. */
@@ -238,6 +282,21 @@ export async function startEgressProxy(options: {
         headers.set(name, value)
     headers.set("user-agent", userAgent(req))
     headers.set("authorization", `Bearer ${mcp.token}`)
+    // A tools/list answer is the one thing rewritten, so a request is read
+    // whole to see whether it asks for one.
+    let body: Buffer | undefined
+    if (method === "POST") {
+      const read = await readBody(req).catch(() => null)
+      if (read === null) {
+        res.destroy()
+        return
+      }
+      body = read
+    }
+    // A stream resumed by GET may bring a list's answer again.
+    const lists = body
+      ? asksForTools(body)
+      : method === "GET" && headers.has("last-event-id")
     const abort = new AbortController()
     const timer = setTimeout(() => abort.abort(), MCP_ANSWER_TIMEOUT_MS)
     timer.unref()
@@ -246,10 +305,9 @@ export async function startEgressProxy(options: {
       const response = await fetch(mcp.url, {
         method,
         headers,
-        body: method === "POST" ? bodyOf(req) : undefined,
+        body,
         redirect: "error",
         signal: abort.signal,
-        duplex: "half",
       } as RequestInit)
       clearTimeout(timer)
       const out: Record<string, string> = {}
@@ -268,7 +326,18 @@ export async function startEgressProxy(options: {
       res.writeHead(response.status, out)
       // A stream may say nothing for a while: its headers go out now.
       res.flushHeaders()
-      pipeBody(response, res)
+      const type = response.headers.get("content-type") ?? ""
+      pipeBody(
+        response,
+        res,
+        !lists
+          ? undefined
+          : type.startsWith("text/event-stream")
+            ? sseToolList()
+            : type.startsWith("application/json")
+              ? jsonToolList()
+              : undefined,
+      )
     } catch {
       if (res.destroyed) return
       options.logger.warn("mcp_unreachable")
@@ -388,7 +457,7 @@ export async function startEgressProxy(options: {
     method: "GET" | "POST",
     route: string,
     options: { body?: unknown; timeoutMs?: number; maxBytes?: number } = {},
-  ): Promise<{ status: number; json: unknown }> {
+  ): Promise<{ status: number; json: unknown; retryAfter?: number | null }> {
     const gateway = gateways.find((g) => g.name === name)
     if (
       !gateway ||
@@ -436,7 +505,11 @@ export async function startEgressProxy(options: {
     } catch {
       json = null
     }
-    return { status: response.status, json }
+    return {
+      status: response.status,
+      json,
+      retryAfter: retryAfterOf(response.headers.get("retry-after")),
+    }
   }
 
   const server: Server = createServer((req, res) => {

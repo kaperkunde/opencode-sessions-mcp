@@ -118,6 +118,12 @@ Mode), whose address is the egress proxy. The proxy sends MCP's streamable HTTP
 to that one address with the token added, and follows no redirect. opencode
 names the tools `pcp_search`, `pcp_execute_read` and so on.
 
+Anthropic's models refuse `allOf`, `anyOf` or `oneOf` at the top level of a
+tool's input schema, and PCP's entry tools have an `allOf` there. So the proxy
+makes each schema of a `tools/list` answer one plain object, and says what it
+dropped in the tool's description; PCP still checks the arguments. Nothing
+else on the route is changed.
+
 | Mode    | PCP's tools opencode asks about                              |
 | ------- | ------------------------------------------------------------ |
 | `edits` | none: **PCP is the gate** (what the token may run, and asks) |
@@ -140,9 +146,14 @@ says; with discovery on, what its `/models` adds (only the models it marks for
 tool use, where it marks them, at most 200); each model's own record where the
 gateway has one (`GET /models/<id>`: context, tool use, image input, price);
 and with `PROBE_MODELS=on`, one tiny tool call per model (16 tokens at most,
-four at once, a pass or a clear failure kept for the container's life; a
-gateway that refuses one, out of credit say, is said once and its models are
-listed untried). Every model gets a context window and a longest answer: the
+two at once on each gateway, a pass or a clear failure kept for the
+container's life; a gateway that refuses one, out of credit say, is said once
+and its models are listed untried). A 429 is tried again after a short wait,
+honouring `Retry-After`, only in the first 15 s of the start. A model left out
+because it could not be tried (one not marked for tools, that got no clear
+answer) is tried again in the background, over about four hours, and listed
+once it passes; opencode's config has it from the start.
+Every model gets a context window and a longest answer: the
 owner's `MODEL_LIMITS`, else the gateway's record, else 128000 and 8192; an
 answer is at most a quarter of the context (never below 2048), so a prompt and
 its answer fit. A model under 64k tokens of context is marked small for agent

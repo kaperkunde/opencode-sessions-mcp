@@ -7,6 +7,8 @@
 import { createServer, type IncomingHttpHeaders } from "node:http"
 import type { AddressInfo } from "node:net"
 
+import { ENTRY_SCHEMA, SEARCH_SCHEMA } from "./pcp-schemas.ts"
+
 export interface McpRequest {
   method: string
   path: string
@@ -87,7 +89,12 @@ export async function startFakeMcp(options: {
           tools: PCP_TOOLS.map((name) => ({
             name,
             description: name,
-            inputSchema: { type: "object", properties: {} },
+            inputSchema:
+              name === "search"
+                ? SEARCH_SCHEMA
+                : name.startsWith("execute_")
+                  ? ENTRY_SCHEMA
+                  : { type: "object", properties: {} },
           })),
         },
       }

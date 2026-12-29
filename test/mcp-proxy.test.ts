@@ -75,6 +75,20 @@ describe("the egress proxy's MCP route", () => {
     expect(seen.body).toMatchObject({ method: "initialize" })
   })
 
+  it("makes a tools/list answer's schemas plain, and nothing else", async () => {
+    const response = await post({
+      jsonrpc: "2.0",
+      id: 9,
+      method: "tools/list",
+    })
+    const { result } = (await response.json()) as {
+      result: { tools: { name: string; inputSchema: object }[] }
+    }
+    expect(result.tools).toHaveLength(8)
+    for (const tool of result.tools)
+      expect(tool.inputSchema, tool.name).not.toHaveProperty("allOf")
+  })
+
   it("streams an answer as it comes", async () => {
     const response = await post({
       jsonrpc: "2.0",

@@ -85,7 +85,7 @@ export type BackendOptions = {
   /** How callers' model ids map to opencode's (one gateway by default). */
   ids?: ModelIds
   /** The models worked out at start; opencode's own list without it. */
-  catalogue?: Catalogue
+  catalogue?: Pick<Catalogue, "models" | "notes">
   workspaces: Workspaces
   environments: Environments
   now?: () => number

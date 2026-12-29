@@ -190,6 +190,15 @@ describe.skipIf(!existsSync(BIN))("PCP's tools in opencode itself", () => {
       expect(offered).toEqual(
         expect.arrayContaining(PCP_TOOLS.map((tool) => `pcp_${tool}`)),
       )
+      // As a model gets them: no schema Anthropic would refuse.
+      for (const r of run.gateway.completions())
+        for (const tool of r.body.tools as {
+          function: { parameters: Record<string, unknown> }
+        }[]) {
+          expect(tool.function.parameters.type).toBe("object")
+          for (const key of ["allOf", "anyOf", "oneOf"])
+            expect(tool.function.parameters).not.toHaveProperty(key)
+        }
       // The token is the proxy's alone.
       expect(run.pcp.requests.length).toBeGreaterThan(0)
       expect(
