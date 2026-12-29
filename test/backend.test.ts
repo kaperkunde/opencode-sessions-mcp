@@ -9,6 +9,8 @@ import { opencodeBackend } from "../src/backend.ts"
 import { Environments } from "../src/environments.ts"
 import { OpencodeClient } from "../src/opencode/client.ts"
 import { budgetOf, type GatewayState } from "../src/opencode/proxy.ts"
+import { ModelIds } from "../src/models.ts"
+import type { CatalogueModel } from "../src/opencode/catalogue.ts"
 import { Workspaces } from "../src/workspaces.ts"
 import { startFakeOpencode, type FakeOpencode } from "./fake-opencode.ts"
 
@@ -16,6 +18,7 @@ import { startFakeOpencode, type FakeOpencode } from "./fake-opencode.ts"
 
 let fake: FakeOpencode
 let gateway: GatewayState
+let states: Map<string, GatewayState>
 beforeAll(async () => {
   fake = await startFakeOpencode()
 })
@@ -31,16 +34,21 @@ beforeEach(() => {
     rateLimit: {},
     rateLimitAt: null,
   }
+  states = new Map([["gateway", gateway]])
+  extra = {}
 })
+
+let extra: Partial<Parameters<typeof opencodeBackend>[0]> = {}
 
 function tools() {
   const client = new OpencodeClient(fake.url, fake.password)
   return sessionTools(
     opencodeBackend({
+      ...extra,
       client,
       version: "0.1.0",
       opencodeVersion: "2.7.0",
-      gateway,
+      gateway: states,
       workspaces: new Workspaces(client, "/data/workspaces", () => "ocs-t"),
       environments: new Environments(mkdtempSync(join(tmpdir(), "ocs-env-"))),
       sleep: async () => {},
@@ -212,5 +220,120 @@ describe("provider_info", () => {
       harness: { name: "opencode", version: "2.7.0" },
       limits: { extra_repos: 0 },
     })
+  })
+})
+
+describe("more gateways", () => {
+  const gateways = [
+    { name: "orq", baseUrl: "", models: [], discover: false },
+    { name: "featherless", baseUrl: "", models: [], discover: false },
+  ]
+  const kimi: CatalogueModel = {
+    id: "featherless/moonshotai/Kimi-K3",
+    gateway: "featherless",
+    model: "moonshotai/Kimi-K3",
+    providerID: "gateway-featherless",
+    label: "moonshotai/Kimi-K3",
+    context: 262144,
+    tools: true,
+    vision: false,
+    price: { input: 3, output: 15 },
+    source: "listed",
+    probe: null,
+  }
+  const fl: GatewayState = {
+    lastStatus: null,
+    lastAt: null,
+    rateLimit: {},
+    rateLimitAt: null,
+    refusal: null,
+  }
+
+  beforeEach(() => {
+    fl.refusal = null
+    states.set("featherless", fl)
+    extra = {
+      ids: new ModelIds(gateways),
+      catalogue: {
+        models: [
+          {
+            ...kimi,
+            id: "fake/coder",
+            gateway: "orq",
+            model: "fake/coder",
+            providerID: "gateway",
+            label: "fake/coder",
+            price: null,
+          },
+          kimi,
+        ],
+        notes: ["featherless/x: left out."],
+      },
+    }
+  })
+
+  it("lists the catalogue, priced, with what was left out", async () => {
+    const { models, note } = await call("list_models")
+    expect(models).toEqual([
+      expect.objectContaining({ id: "fake/coder", default: true }),
+      {
+        id: "featherless/moonshotai/Kimi-K3",
+        label: "moonshotai/Kimi-K3 ($3.00 in / $15.00 out per 1M tokens)",
+        context_tokens: 262144,
+        tools: true,
+        vision: false,
+        default: false,
+      },
+    ])
+    expect(note).toBe("featherless/x: left out.")
+  })
+
+  it("sends on another gateway's model under its provider, and names it back", async () => {
+    const s = fake.addSession()
+    await call("send_message", {
+      session_id: s.info.id,
+      message: "hi",
+      model: "featherless/moonshotai/Kimi-K3",
+    })
+    expect(s.info.model).toEqual({
+      id: "moonshotai/Kimi-K3",
+      providerID: "gateway-featherless",
+    })
+    const detail = await call("get_session", { session_id: s.info.id })
+    expect(detail.session.model).toBe("featherless/moonshotai/Kimi-K3")
+  })
+
+  it("says why a working session is held up: its gateway refused just now", async () => {
+    const s = fake.addSession({
+      model: { id: "moonshotai/Kimi-K3", providerID: "gateway-featherless" },
+    })
+    s.active = true
+    fl.refusal = { status: 429, at: Date.now(), retryAfter: 30 }
+    const status = await call("session_status", { session_id: s.info.id })
+    expect(status.state).toBe("working")
+    expect(status.pending_note).toBe(
+      "The gateway featherless answered 429: a rate limit, a concurrency limit or a budget is spent. Try again later, or switch to another model. opencode may be trying again (the gateway asked for 30 s).",
+    )
+  })
+
+  it("names the gateway when a turn ended on its refusal", async () => {
+    const s = fake.addSession({
+      model: { id: "moonshotai/Kimi-K3", providerID: "gateway-featherless" },
+    })
+    fake.stage(s.info.id, {
+      type: "idle",
+      outcome: "failed",
+      error: {
+        type: "provider.http",
+        status: 402,
+        message:
+          "The gateway featherless is out of credit (402): add credit there, or switch to another model.",
+      },
+    } as never)
+    const status = await call("session_status", { session_id: s.info.id })
+    expect(status.state).toBe("stalled")
+    expect(status.pending_note).toBe(
+      "The gateway featherless is out of credit (402): add credit there, or switch to another model. It goes on when a new message is sent.",
+    )
   })
 })

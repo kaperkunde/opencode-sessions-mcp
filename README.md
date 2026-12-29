@@ -29,6 +29,8 @@ PCP ──MCP──▶ :8080 this server (uid 10001)
                  │ placeholder key
                  ▼
              127.0.0.1:<port> egress proxy (in this server) ──Bearer <key>──▶ gateway
+                                  /v1/…  → the main gateway, its key
+                                  /g/<name>/v1/… → a second one, its own key
 ```
 
 ## Tools
@@ -59,56 +61,109 @@ itself against this service.
 
 Each checked against opencode 2.7.0 and a fake gateway (`test/live`).
 
-| What                      | How                                                                                                                                                                                                                                                         | Status      |
-| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
-| list, get                 | `GET /api/session` (cursor, archived filter), `GET /api/session/:id`                                                                                                                                                                                        | native      |
-| status, events, cursor    | `GET /api/session/:id/message` (paged, durable), `GET /api/session/active`, pending permission and form lists; a turn's end is opencode's `idle` message                                                                                                    | native      |
-| btw (`ask_session`)       | `POST /api/experimental/session/:id/side`: a side thread forked from the context, kept out of the conversation and the list; its `handoff` tool is denied by config                                                                                         | native      |
-| send, priority            | `POST …/prompt` with `delivery`: `later` queues, `next` steers (before the next model call), `now` steers and interrupts with `resume=true`                                                                                                                 | native      |
-| interrupt                 | `POST …/interrupt`                                                                                                                                                                                                                                          | native      |
-| compact                   | `POST …/compact`, waited for in the messages; takes no instructions                                                                                                                                                                                         | native      |
-| permission reply          | `POST …/permission/:id/reply` with `once` or `reject` (never `always`: standing rules are the owner's, in config); the input shown is the tool part's                                                                                                       | native      |
-| questions                 | the `question` tool's form: `POST …/form/:id/reply`, or `DELETE` to decline                                                                                                                                                                                 | native      |
-| models                    | `list_models` from `GET /api/model` (the gateway's provider only) and `/api/model/default`; `model` on start (`POST /api/session`) and send, or `run_command "/model <id>"` (`POST …/model`), from the next call                                            | native      |
-| token usage, cost         | `token_usage`: a session's `tokens` and `cost`, or `GET /api/experimental/session/stats` over all; cost is null unless opencode has prices (ORQ's `/models` gives none); `budget` from the gateway's `X-RateLimit-*-Cost`/`-Tokens` headers the proxy keeps | native      |
-| context use               | `session_status.context` from `GET /api/experimental/session/:id/context/usage` (null if that fails)                                                                                                                                                        | native      |
-| plan usage (`plan_usage`) | opencode's usage limits cover its own Console only; a gateway's budget shows in its `X-RateLimit-*` headers, which the proxy keeps                                                                                                                          | unsupported |
-| archive, rename           | `PATCH /api/session/:id`                                                                                                                                                                                                                                    | native      |
-| several sessions          | one opencode, many sessions at once                                                                                                                                                                                                                         | native      |
-| start, workspaces         | clone (git, once per repository) → `POST /api/worktree` (runs the project's setup script) → a branch `ocs/<name>` → `POST /api/session` in it → the task                                                                                                    | emulated    |
-| environments              | workspace templates kept by this server: a setup script and a toolchain check; network is the container's                                                                                                                                                   | emulated    |
-| extra repositories        | refused for now                                                                                                                                                                                                                                             | unsupported |
-| connectors                | not given to self-hosted sessions yet                                                                                                                                                                                                                       | unsupported |
+| What                      | How                                                                                                                                                                                                                                                                                 | Status      |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| list, get                 | `GET /api/session` (cursor, archived filter), `GET /api/session/:id`                                                                                                                                                                                                                | native      |
+| status, events, cursor    | `GET /api/session/:id/message` (paged, durable), `GET /api/session/active`, pending permission and form lists; a turn's end is opencode's `idle` message                                                                                                                            | native      |
+| btw (`ask_session`)       | `POST /api/experimental/session/:id/side`: a side thread forked from the context, kept out of the conversation and the list; its `handoff` tool is denied by config                                                                                                                 | native      |
+| send, priority            | `POST …/prompt` with `delivery`: `later` queues, `next` steers (before the next model call), `now` steers and interrupts with `resume=true`                                                                                                                                         | native      |
+| interrupt                 | `POST …/interrupt`                                                                                                                                                                                                                                                                  | native      |
+| compact                   | `POST …/compact`, waited for in the messages; takes no instructions                                                                                                                                                                                                                 | native      |
+| permission reply          | `POST …/permission/:id/reply` with `once` or `reject` (never `always`: standing rules are the owner's, in config); the input shown is the tool part's                                                                                                                               | native      |
+| questions                 | the `question` tool's form: `POST …/form/:id/reply`, or `DELETE` to decline                                                                                                                                                                                                         | native      |
+| models                    | `list_models` from the catalogue this server builds at start (below), with prices; `model` on start (`POST /api/session`) and send, or `run_command "/model <id>"` (`POST …/model`), from the next call                                                                             | native      |
+| token usage, cost         | `token_usage`: a session's `tokens` and `cost`, or `GET /api/experimental/session/stats` over all; cost is opencode's, from the catalogue's prices (a gateway's own, or `PRICES`), null without; `budget` from the gateway's `X-RateLimit-*-Cost`/`-Tokens` headers the proxy keeps | native      |
+| context use               | `session_status.context` from `GET /api/experimental/session/:id/context/usage` (null if that fails)                                                                                                                                                                                | native      |
+| plan usage (`plan_usage`) | opencode's usage limits cover its own Console only; a gateway's budget shows in its `X-RateLimit-*` headers, which the proxy keeps                                                                                                                                                  | unsupported |
+| archive, rename           | `PATCH /api/session/:id`                                                                                                                                                                                                                                                            | native      |
+| several sessions          | one opencode, many sessions at once                                                                                                                                                                                                                                                 | native      |
+| start, workspaces         | clone (git, once per repository) → `POST /api/worktree` (runs the project's setup script) → a branch `ocs/<name>` → `POST /api/session` in it → the task                                                                                                                            | emulated    |
+| environments              | workspace templates kept by this server: a setup script and a toolchain check; network is the container's                                                                                                                                                                           | emulated    |
+| extra repositories        | refused for now                                                                                                                                                                                                                                                                     | unsupported |
+| connectors                | not given to self-hosted sessions yet                                                                                                                                                                                                                                               | unsupported |
 
 ## Setup
 
 In PCP, launch it as a service from `docs/pcp-service.yaml`. The variables:
 
-| Variable           | What                                                                                                         |
-| ------------------ | ------------------------------------------------------------------------------------------------------------ |
-| `GATEWAY_BASE_URL` | The OpenAI-compatible address (required).                                                                    |
-| `GATEWAY_API_KEY`  | The gateway's key, a secret. Only the proxy sends it.                                                        |
-| `DEFAULT_MODEL`    | The model new sessions use, as the gateway names it (required). One with tool calling.                       |
-| `MODELS`           | More models, comma-separated, besides what the gateway's `/models` lists (`DISCOVER_MODELS=off` to skip it). |
-| `PERMISSION_MODE`  | `edits` (default: shell, web and outside-the-worktree ask), `ask` (edits too), `auto` (nothing asks).        |
-| `WORKSPACE_REPO`   | `owner/name`, cloned at start.                                                                               |
-| `MCP_AUTH_TOKEN`   | PCP makes it. `MCP_ALLOWED_HOSTS` only off loopback.                                                         |
+| Variable                 | What                                                                                                                |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------- |
+| `GATEWAY_BASE_URL`       | The OpenAI-compatible address (required).                                                                           |
+| `GATEWAY_API_KEY`        | The gateway's key, a secret. Only the proxy sends it.                                                               |
+| `GATEWAY_NAME`           | Its name in messages (`orq`); `gateway` when unset.                                                                 |
+| `DEFAULT_MODEL`          | The model new sessions use (required), as the catalogue names it. One with tool calling.                            |
+| `MODELS`                 | The gateway's models, comma-separated, listed whatever its `/models` says.                                          |
+| `DISCOVER_MODELS`        | `on` (default) adds what the gateway's `/models` lists; `off` keeps to `MODELS` and `DEFAULT_MODEL`.                |
+| `GATEWAY2_NAME` (to `4`) | A second (third, fourth) gateway: its name, the prefix of its models' ids (`featherless/moonshotai/Kimi-K3`).       |
+| `GATEWAYn_BASE_URL`      | Its address.                                                                                                        |
+| `GATEWAYn_API_KEY`       | Its key, a secret, held by the proxy alone.                                                                         |
+| `GATEWAYn_MODELS`        | Its models, as it names them.                                                                                       |
+| `GATEWAYn_DISCOVER`      | `on` adds the tool-capable models its `/models` lists; `off` (default) keeps to `GATEWAYn_MODELS`.                  |
+| `PRICES`                 | `model=input/output` in USD per million tokens, comma-separated; wins over a gateway's own.                         |
+| `PROBE_MODELS`           | `on` tries each model with one small tool call at start and lists only those that call it (`DEFAULT_MODEL` always). |
+| `PERMISSION_MODE`        | `edits` (default: shell, web and outside-the-worktree ask), `ask` (edits too), `auto` (nothing asks).               |
+| `WORKSPACE_REPO`         | `owner/name`, cloned at start.                                                                                      |
+| `MCP_AUTH_TOKEN`         | PCP makes it. `MCP_ALLOWED_HOSTS` only off loopback.                                                                |
+
+### The catalogue of models
+
+This server works out the models sessions may use when it starts
+(`src/opencode/catalogue.ts`), and hands them to opencode with their limits and
+prices; opencode discovers none itself. For each gateway: every model its list
+names (`MODELS`, `GATEWAYn_MODELS`) and `DEFAULT_MODEL`, whatever its `/models`
+says; with discovery on, what its `/models` adds (only the models it marks for
+tool use, where it marks them, at most 200); each model's own record where the
+gateway has one (`GET /models/<id>`: context, tool use, image input, price);
+and with `PROBE_MODELS=on`, one small tool call per model. A model a gateway
+marks as not for tools is left out unless a probe passes; what was left out is
+in `list_models`'s note. The main gateway's models keep their ids as it names
+them; another gateway's carry its name in front, and the proxy sends each to
+its own gateway with its own key.
+
+A gateway's refusal (401, 402 out of credit, 403, 429) is answered by the proxy
+in its own words, naming the gateway; a session that ends on one is `stalled`
+with that note, and one opencode is retrying shows it as `pending_note` while it
+works.
 
 ### ORQ
 
 ```
 GATEWAY_BASE_URL=https://my.orq.ai/v3/router
 GATEWAY_API_KEY=<your ORQ API key, as a PCP secret>
-DEFAULT_MODEL=openai/gpt-5.4-mini
+GATEWAY_NAME=orq
+MODELS=anthropic/claude-sonnet-5-6,anthropic/claude-opus-5-6,openai/gpt-5.4-mini
+DISCOVER_MODELS=off
+DEFAULT_MODEL=anthropic/claude-sonnet-5-6
+PRICES=anthropic/claude-sonnet-5-6=2/10,anthropic/claude-opus-5-6=4/20
+PROBE_MODELS=on
 ```
 
 ORQ's router is OpenAI-compatible (`/chat/completions` with streaming, tool
 calls and a final usage chunk), takes `Authorization: Bearer <key>`, and names
-models `provider/model`. Its `/models` lists ids only (no prices or limits);
-opencode takes limits from models.dev where it knows the model. A spent budget
+models `provider/model`. Its `/models` lists only the models shared with the
+key's project, ids only (no prices or limits), and routes models it does not
+list: name the ones to offer in `MODELS`. A model routes only once it is
+enabled in the workspace's Model Garden. Prices are on ORQ's Models page, not
+in its API: give them in `PRICES` for costs. A spent budget
 is a 429, which a session reports as a gateway failure. OpenAI reasoning models
 through `/chat/completions` with tools need `reasoning_effort: "none"` there;
-choose a non-reasoning model as the default for now.
+choose a non-reasoning model as the default for now (`PROBE_MODELS=on` leaves
+out one that refuses tools there).
+
+### Featherless, as a second gateway
+
+```
+GATEWAY2_NAME=featherless
+GATEWAY2_BASE_URL=https://api.featherless.ai/v1
+GATEWAY2_API_KEY=<your Featherless API key, as a PCP secret>
+GATEWAY2_MODELS=moonshotai/Kimi-K3,moonshotai/Kimi-K2.7-Code,deepseek-ai/DeepSeek-V4-Flash
+```
+
+Featherless serves each model's record (`/models/<id>`: context, `tool_use`,
+prices per million tokens), so its models need no `PRICES`. Its `/models` lists
+tens of thousands of models: keep `GATEWAY2_DISCOVER` off and name them. Out of
+credit is a 402, which the session and `session_status` report as
+`The gateway featherless is out of credit`.
 
 The same as plain opencode config (v2), for reference:
 
@@ -151,12 +206,13 @@ or `MODELS` so it is marked as tool-calling.
 
 ## Security
 
-- **The gateway key never enters opencode.** opencode's tools run with
+- **The gateway keys never enter opencode.** opencode's tools run with
   opencode's environment, and an environment variable there is one the model
   can print (checked: with the key and `OPENCODE_PASSWORD` in opencode's
   environment, both showed in the agent's shell). So opencode talks to an
   egress proxy on 127.0.0.1 with a placeholder; the proxy, inside this server,
-  adds the key. The agent can send requests through it (it can spend), never
+  adds the key of the gateway the path names (`/v1` the main one,
+  `/g/<name>/v1` another). The agent can send requests through it (it can spend), never
   read the key.
 - **No password is handed to opencode.** opencode makes its own and prints it
   once; this server reads it from opencode's output.
@@ -176,7 +232,7 @@ or `MODELS` so it is marked as tool-calling.
 ## Where it connects
 
 `src/opencode/client.ts` (opencode on 127.0.0.1) and `src/opencode/proxy.ts`
-(the gateway) dial out; `src/http.ts` and the proxy listen; only
+(the gateways, also for the catalogue's requests at start) dial out; `src/http.ts` and the proxy listen; only
 `src/opencode/process.ts` starts a process (opencode). Lint enforces it. The
 agent itself reaches whatever the container's network reaches (git clones from
 github.com, models.dev for model metadata).

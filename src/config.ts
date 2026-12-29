@@ -8,17 +8,38 @@ import type { PermissionMode } from "./opencode/settings.ts"
  * never its value. None of these reach opencode or the agent's shell:
  * opencode is started with an environment of its own (process.ts).
  */
-export type Config = {
+export type Gateway = {
+  /**
+   * Its name: the main gateway's is GATEWAY_NAME (or "gateway"); another's
+   * is the prefix of its models' ids (`featherless/moonshotai/Kimi-K3`).
+   */
+  name: string
   /** The OpenAI-compatible base URL, as `…/v1` (ORQ: https://my.orq.ai/v3/router). */
-  gatewayBaseUrl: string
+  baseUrl: string
   /** Sent as `Authorization: Bearer …` by the egress proxy only. */
-  gatewayApiKey?: string
-  /** A model id as the gateway names it (`openai/gpt-5.4-mini` on ORQ). */
+  apiKey?: string
+  /** Models listed whatever its /models says, as the gateway names them. */
+  models: string[]
+  /** Whether its /models adds the rest (tool-capable ones, where it says). */
+  discover: boolean
+}
+
+/** USD per million tokens. */
+export type Price = { input: number; output: number }
+
+export type Config = {
+  /** The main gateway first, then GATEWAY2… in order. */
+  gateways: Gateway[]
+  /**
+   * The model new sessions use, as callers name it: a main-gateway model
+   * as that gateway names it (`openai/gpt-5.4-mini` on ORQ), another
+   * gateway's with its name in front (`featherless/moonshotai/Kimi-K3`).
+   */
   defaultModel: string
-  /** Models to list besides what the gateway's /models answers. */
-  extraModels: string[]
-  /** Whether opencode asks the gateway's /models for the rest. */
-  discoverModels: boolean
+  /** Prices from PRICES, by the id callers use; they win over a gateway's. */
+  prices: Record<string, Price>
+  /** Whether each model is tried with one small tool call at start. */
+  probeModels: boolean
   /** What opencode asks before (settings.ts permissionRules). */
   permissionMode: PermissionMode
   /** owner/name: cloned once at start, so the first session is quick. */
@@ -60,17 +81,22 @@ function uid(env: Env, name: string, fallback: number): number {
   return value
 }
 
-export function loadConfig(env: Env = process.env): Config {
-  const base = trimmed(env, "GATEWAY_BASE_URL")
+/** A gateway's name: lower case, as a model id's first part. */
+export const GATEWAY_NAME = /^[a-z][a-z0-9-]{0,30}$/
+/** How many gateways besides the main one: GATEWAY2 … GATEWAY4. */
+export const MORE_GATEWAYS = 3
+
+function baseUrl(env: Env, name: string, example: string): string {
+  const base = trimmed(env, name)
   if (!base)
     throw new ConfigError(
-      "GATEWAY_BASE_URL is not set: the OpenAI-compatible address, such as https://my.orq.ai/v3/router or http://ollama:11434/v1.",
+      `${name} is not set: the OpenAI-compatible address, such as ${example}.`,
     )
   let url: URL
   try {
     url = new URL(base)
   } catch {
-    throw new ConfigError("GATEWAY_BASE_URL is an http(s) address.")
+    throw new ConfigError(`${name} is an http(s) address.`)
   }
   if (
     (url.protocol !== "https:" && url.protocol !== "http:") ||
@@ -80,24 +106,103 @@ export function loadConfig(env: Env = process.env): Config {
     url.hash
   )
     throw new ConfigError(
-      "GATEWAY_BASE_URL is an http(s) address with no user, query or fragment.",
+      `${name} is an http(s) address with no user, query or fragment.`,
     )
+  return url.href.replace(/\/+$/, "")
+}
+
+function modelList(env: Env, name: string): string[] {
+  const models = (trimmed(env, name) ?? "")
+    .split(",")
+    .map((m) => m.trim())
+    .filter(Boolean)
+  if (models.some((m) => !MODEL_ID.test(m)))
+    throw new ConfigError(`${name} is a comma-separated list of model ids.`)
+  return [...new Set(models)]
+}
+
+function onOff(env: Env, name: string, fallback: "on" | "off"): boolean {
+  const value = trimmed(env, name) ?? fallback
+  if (value !== "on" && value !== "off")
+    throw new ConfigError(`${name} is on or off.`)
+  return value === "on"
+}
+
+const PRICE = /^([0-9]+(?:\.[0-9]+)?)\/([0-9]+(?:\.[0-9]+)?)$/
+
+/** PRICES: `<model id>=<input>/<output>` per million tokens, comma-separated. */
+function prices(env: Env): Record<string, Price> {
+  const out: Record<string, Price> = {}
+  for (const entry of (trimmed(env, "PRICES") ?? "").split(",")) {
+    if (!entry.trim()) continue
+    const at = entry.lastIndexOf("=")
+    const id = entry.slice(0, at).trim()
+    const price = PRICE.exec(entry.slice(at + 1).trim())
+    if (at < 1 || !MODEL_ID.test(id) || !price)
+      throw new ConfigError(
+        "PRICES is a comma-separated list of <model id>=<input>/<output> in USD per million tokens, such as openai/gpt-5.4-mini=0.25/2.",
+      )
+    out[id] = { input: Number(price[1]), output: Number(price[2]) }
+  }
+  return out
+}
+
+export function loadConfig(env: Env = process.env): Config {
+  const main: Gateway = {
+    name: trimmed(env, "GATEWAY_NAME") ?? "gateway",
+    baseUrl: baseUrl(
+      env,
+      "GATEWAY_BASE_URL",
+      "https://my.orq.ai/v3/router or http://ollama:11434/v1",
+    ),
+    apiKey: trimmed(env, "GATEWAY_API_KEY"),
+    models: modelList(env, "MODELS"),
+    discover: onOff(env, "DISCOVER_MODELS", "on"),
+  }
+  if (!GATEWAY_NAME.test(main.name))
+    throw new ConfigError(
+      "GATEWAY_NAME is a short lower-case name, such as orq.",
+    )
+  const gateways = [main]
+  for (let n = 2; n <= MORE_GATEWAYS + 1; n++) {
+    const prefix = `GATEWAY${n}`
+    const set = ["NAME", "BASE_URL", "API_KEY", "MODELS", "DISCOVER"].filter(
+      (part) => trimmed(env, `${prefix}_${part}`) !== undefined,
+    )
+    if (set.length === 0) continue
+    const name = trimmed(env, `${prefix}_NAME`)
+    if (!name || !GATEWAY_NAME.test(name))
+      throw new ConfigError(
+        `${prefix}_NAME is a short lower-case name, such as featherless: its models' ids start with it.`,
+      )
+    if (gateways.some((g) => g.name === name))
+      throw new ConfigError(`${prefix}_NAME is the name of another gateway.`)
+    gateways.push({
+      name,
+      baseUrl: baseUrl(
+        env,
+        `${prefix}_BASE_URL`,
+        "https://api.featherless.ai/v1",
+      ),
+      apiKey: trimmed(env, `${prefix}_API_KEY`),
+      models: modelList(env, `${prefix}_MODELS`),
+      discover: onOff(env, `${prefix}_DISCOVER`, "off"),
+    })
+  }
 
   const defaultModel = trimmed(env, "DEFAULT_MODEL")
   if (!defaultModel || !MODEL_ID.test(defaultModel))
     throw new ConfigError(
-      "DEFAULT_MODEL is a model id as the gateway names it, such as openai/gpt-5.4-mini.",
+      "DEFAULT_MODEL is a model id as the gateway names it, such as openai/gpt-5.4-mini (another gateway's with its name in front, such as featherless/moonshotai/Kimi-K3).",
     )
-  const extraModels = (trimmed(env, "MODELS") ?? "")
-    .split(",")
-    .map((m) => m.trim())
-    .filter(Boolean)
-  if (extraModels.some((m) => !MODEL_ID.test(m)))
-    throw new ConfigError("MODELS is a comma-separated list of model ids.")
-
-  const discovery = trimmed(env, "DISCOVER_MODELS") ?? "on"
-  if (discovery !== "on" && discovery !== "off")
-    throw new ConfigError("DISCOVER_MODELS is on or off.")
+  // A main-gateway model whose first part is another gateway's name would
+  // go to that gateway: refuse the clash rather than guess.
+  for (const g of gateways.slice(1))
+    for (const id of main.models)
+      if (id.split("/")[0] === g.name)
+        throw new ConfigError(
+          `MODELS has ${id}, whose first part is the name of another gateway (${g.name}): rename that gateway.`,
+        )
 
   const permissionMode = trimmed(env, "PERMISSION_MODE") ?? "edits"
   if (
@@ -153,11 +258,10 @@ export function loadConfig(env: Env = process.env): Config {
     throw new ConfigError("AGENT_UID and SERVICE_UID are different users.")
 
   return {
-    gatewayBaseUrl: url.href.replace(/\/+$/, ""),
-    gatewayApiKey: trimmed(env, "GATEWAY_API_KEY"),
+    gateways,
     defaultModel,
-    extraModels,
-    discoverModels: discovery === "on",
+    prices: prices(env),
+    probeModels: onOff(env, "PROBE_MODELS", "off"),
     permissionMode,
     workspaceRepo,
     dataDir,

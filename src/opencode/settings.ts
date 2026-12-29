@@ -6,19 +6,25 @@
  * opencode.json is not read at all (OPENCODE_DISABLE_PROJECT_CONFIG), so
  * a cloned repository cannot loosen the rules or add a plugin.
  *
- * It holds no secret: the provider's address is the egress proxy on
- * 127.0.0.1 and its key a placeholder (proxy.ts adds the real one).
+ * It holds no secret: each provider's address is the egress proxy on
+ * 127.0.0.1 and its key a placeholder (proxy.ts adds the real one). The
+ * models are the catalogue's (catalogue.ts), with their prices, so that
+ * opencode counts each session's cost; opencode discovers none itself.
  */
+
+import type { CatalogueModel } from "./catalogue.ts"
 
 export type PermissionMode = "ask" | "edits" | "auto"
 
-export const PROVIDER_ID = "gateway"
+export { MAIN_PROVIDER as PROVIDER_ID } from "../models.ts"
+import { MAIN_PROVIDER } from "../models.ts"
 
 export type SettingsInput = {
-  proxyBaseUrl: string
-  defaultModel: string
-  extraModels: string[]
-  discoverModels: boolean
+  /** Each gateway's provider, its name and its address on the proxy. */
+  providers: { providerID: string; name: string; baseUrl: string }[]
+  /** opencode's ref of the default model. */
+  defaultModel: { providerID: string; id: string }
+  models: CatalogueModel[]
   permissionMode: PermissionMode
 }
 
@@ -48,36 +54,56 @@ export function permissionRules(mode: PermissionMode): Rule[] {
   return rules
 }
 
+function modelEntry(m: CatalogueModel): Record<string, unknown> {
+  return {
+    name: m.label,
+    capabilities: {
+      tools: true,
+      input: m.vision ? ["text", "image"] : ["text"],
+      output: ["text"],
+    },
+    ...(m.context ? { limit: { context: m.context } } : {}),
+    ...(m.price
+      ? { cost: { input: m.price.input, output: m.price.output } }
+      : {}),
+  }
+}
+
 export function opencodeSettings(
   input: SettingsInput,
 ): Record<string, unknown> {
-  const models: Record<string, unknown> = {}
-  for (const id of [input.defaultModel, ...input.extraModels])
-    models[id] = { name: id, capabilities: { tools: true } }
+  const providers: Record<string, unknown> = {}
+  for (const p of input.providers) {
+    const models: Record<string, unknown> = {}
+    for (const m of input.models)
+      if (m.providerID === p.providerID) models[m.model] = modelEntry(m)
+    providers[p.providerID] = {
+      name: p.name,
+      package: "@opencode/ai/providers/openai-compatible",
+      settings: {
+        baseURL: p.baseUrl,
+        // The proxy drops it and sends the real key.
+        apiKey: "placeholder-the-proxy-adds-the-key",
+      },
+      models,
+    }
+  }
   return {
     $schema: "https://opencode.ai/config.json",
     update: "disable",
     share: "disabled",
-    model: `${PROVIDER_ID}/${input.defaultModel}`,
-    providers: {
-      [PROVIDER_ID]: {
-        name: "Gateway",
-        package: "@opencode/ai/providers/openai-compatible",
-        settings: {
-          baseURL: input.proxyBaseUrl,
-          // The proxy drops it and sends the real key.
-          apiKey: "placeholder-the-proxy-adds-the-key",
-        },
-        ...(input.discoverModels ? { discovery: { format: "openai" } } : {}),
-        models,
-      },
-    },
+    model: `${input.defaultModel.providerID}/${input.defaultModel.id}`,
+    providers,
     permissions: permissionRules(input.permissionMode),
-    // Only the gateway: no other provider opencode would find on its own
+    // Only the gateways: no other provider opencode would find on its own
     // (its free models, a cloud's credential chain).
     policies: [
       { action: "provider.use", resource: "*", effect: "deny" },
-      { action: "provider.use", resource: `${PROVIDER_ID}*`, effect: "allow" },
+      {
+        action: "provider.use",
+        resource: `${MAIN_PROVIDER}*`,
+        effect: "allow",
+      },
     ],
   }
 }

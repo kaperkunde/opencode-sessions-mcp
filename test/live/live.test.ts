@@ -17,6 +17,9 @@ import {
 } from "../../src/opencode/process.ts"
 import { startEgressProxy, type EgressProxy } from "../../src/opencode/proxy.ts"
 import { opencodeSettings } from "../../src/opencode/settings.ts"
+import { buildCatalogue } from "../../src/opencode/catalogue.ts"
+import type { Gateway } from "../../src/config.ts"
+import { ModelIds, providerOf } from "../../src/models.ts"
 import type { SessionBackend } from "@kaperkunde/agent-sessions"
 import { callSessionTool, sessionTools } from "@kaperkunde/agent-sessions/mcp"
 
@@ -40,9 +43,11 @@ if (!HAVE)
   )
 
 const KEY = "fake-gateway-key-for-tests"
+const SECOND_KEY = "second-gateway-key-for-tests"
 const logger = createLogger(process.env.OCS_LIVE_LOG ? undefined : () => {})
 
 let gateway: FakeGateway
+let second: FakeGateway
 let proxy: EgressProxy
 let opencode: Started
 let client: OpencodeClient
@@ -88,9 +93,43 @@ async function newSession(title: string): Promise<string> {
 describe.skipIf(!HAVE)("against opencode itself", () => {
   beforeAll(async () => {
     gateway = await startFakeGateway({ key: KEY })
-    proxy = await startEgressProxy({
-      upstream: gateway.url,
-      apiKey: KEY,
+    // Like Featherless: model records with tool use and prices.
+    second = await startFakeGateway({
+      key: SECOND_KEY,
+      records: [
+        {
+          id: "moonshotai/Kimi-K3",
+          context_length: 262144,
+          features: { tool_use: true },
+          price: { input: 3, output: 15 },
+        },
+        { id: "moonshotai/Kimi-K3.1-Pro", features: { image_input: true } },
+      ],
+    })
+    const gateways: Gateway[] = [
+      {
+        name: "gateway",
+        baseUrl: gateway.url,
+        apiKey: KEY,
+        models: ["fake/coder", "fake/small"],
+        discover: true,
+      },
+      {
+        name: "featherless",
+        baseUrl: second.url,
+        apiKey: SECOND_KEY,
+        models: ["moonshotai/Kimi-K3", "moonshotai/Kimi-K3.1-Pro"],
+        discover: false,
+      },
+    ]
+    proxy = await startEgressProxy({ gateways, logger })
+    const ids = new ModelIds(gateways)
+    const catalogue = await buildCatalogue({
+      gateways,
+      defaultModel: "fake/coder",
+      prices: {},
+      probe: false,
+      proxy,
       logger,
     })
     const dir = mkdtempSync(join(tmpdir(), "ocs-live-"))
@@ -98,10 +137,13 @@ describe.skipIf(!HAVE)("against opencode itself", () => {
     const env = await prepare({
       layout: dirs,
       settings: opencodeSettings({
-        proxyBaseUrl: proxy.baseUrl,
-        defaultModel: "fake/coder",
-        extraModels: [],
-        discoverModels: true,
+        providers: gateways.map((g, i) => ({
+          providerID: providerOf(g, i),
+          name: g.name,
+          baseUrl: proxy.baseUrlOf(g.name),
+        })),
+        defaultModel: ids.toRef("fake/coder"),
+        models: catalogue.models,
         permissionMode: "edits",
       }),
       env: { ...process.env, NODE_ENV: "test" },
@@ -147,7 +189,9 @@ describe.skipIf(!HAVE)("against opencode itself", () => {
       pollMs: 200,
       version: "0.1.0",
       opencodeVersion: await client.version(),
-      gateway: proxy.state,
+      gateway: proxy.states,
+      ids,
+      catalogue,
     })
   }, 90_000)
 
@@ -155,6 +199,7 @@ describe.skipIf(!HAVE)("against opencode itself", () => {
     opencode?.child.kill("SIGTERM")
     await proxy?.close()
     await gateway?.close()
+    await second?.close()
   })
 
   it("sends a message and reads the turn's result; the key goes only through the proxy", async () => {
@@ -364,6 +409,60 @@ describe.skipIf(!HAVE)("against opencode itself", () => {
       true,
     )
   })
+
+  it("runs a second gateway's model by its prefix, with that gateway's key, priced", async () => {
+    const models = await call("list_models")
+    const kimi = models.models.find(
+      (m: { id: string }) => m.id === "featherless/moonshotai/Kimi-K3",
+    )
+    expect(kimi).toMatchObject({
+      label: "moonshotai/Kimi-K3 ($3.00 in / $15.00 out per 1M tokens)",
+      context_tokens: 262144,
+      tools: true,
+      default: false,
+    })
+    // Not marked for tools there, and not tried: left out, and said so.
+    expect(models.models.map((m: { id: string }) => m.id)).not.toContain(
+      "featherless/moonshotai/Kimi-K3.1-Pro",
+    )
+    expect(models.note).toContain("moonshotai/Kimi-K3.1-Pro")
+
+    const id = await newSession("live second gateway")
+    const before = gateway.completions().length
+    await call("send_message", {
+      session_id: id,
+      message: "over there",
+      model: "featherless/moonshotai/Kimi-K3",
+    })
+    const status = await settled(id)
+    expect(status.recent[0]).toMatchObject({ text: "echo: over there" })
+    const sent = second.completions()
+    expect(sent.at(-1)!.body.model).toBe("moonshotai/Kimi-K3")
+    expect(sent.every((r) => r.authorization === `Bearer ${SECOND_KEY}`)).toBe(
+      true,
+    )
+    expect(gateway.completions().length).toBe(before)
+    const { session } = await call("get_session", { session_id: id })
+    expect(session.model).toBe("featherless/moonshotai/Kimi-K3")
+    const usage = await call("token_usage", { session_id: id })
+    expect(usage.cost?.currency).toBe("USD")
+    expect(usage.cost?.amount).toBeGreaterThan(0)
+  })
+
+  it("says plainly that a gateway is out of credit, naming it", async () => {
+    const id = await newSession("live no credit")
+    await call("send_message", {
+      session_id: id,
+      message: "[[status:402]]",
+      model: "featherless/moonshotai/Kimi-K3",
+    })
+    const status = await settled(id)
+    expect(status.state).toBe("stalled")
+    expect(status.pending_note).toMatch(
+      /^The gateway featherless is out of credit/,
+    )
+    expect(JSON.stringify(status)).not.toContain("own words")
+  }, 120_000)
 
   it.skipIf(process.env.OCS_LIVE_CLONE === "0")(
     "starts a session: clones the repository, makes its worktree and branch, and sends the task",

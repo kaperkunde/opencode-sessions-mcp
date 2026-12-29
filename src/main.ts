@@ -11,14 +11,16 @@ import {
   startOpencode,
   waitReady,
 } from "./opencode/process.ts"
+import { buildCatalogue } from "./opencode/catalogue.ts"
 import { startEgressProxy } from "./opencode/proxy.ts"
 import { opencodeSettings } from "./opencode/settings.ts"
 import { createLogger } from "./log.ts"
+import { ModelIds, providerOf } from "./models.ts"
 import { Workspaces } from "./workspaces.ts"
 
 /**
- * Starts the service: the egress proxy (which alone holds the gateway
- * key), opencode beside it as the agent's user, then the MCP door as this
+ * Starts the service: the egress proxy (which alone holds the gateways'
+ * keys), the catalogue of models, opencode beside it as the agent's user, then the MCP door as this
  * server's own user. The order matters: the key and the MCP token are read
  * while root, opencode gets neither, and root is given up before the first
  * request is served.
@@ -41,28 +43,37 @@ if (!config.authToken)
   logger.warn("mcp_auth_off", {
     message: "MCP_AUTH=off: anything that reaches the port can use the tools.",
   })
-if (!config.gatewayApiKey)
-  logger.warn("gateway_key_unset", {
-    message:
-      "GATEWAY_API_KEY is not set: requests go to the gateway without a key.",
-  })
+for (const gateway of config.gateways)
+  if (!gateway.apiKey)
+    logger.warn("gateway_key_unset", {
+      gateway: gateway.name,
+      message: "No API key: requests go to this gateway without one.",
+    })
 
 const dirs = layout(config.dataDir)
 const users = isRoot()
   ? { agent: config.agentUid, service: config.serviceUid }
   : undefined
-const proxy = await startEgressProxy({
-  upstream: config.gatewayBaseUrl,
-  apiKey: config.gatewayApiKey,
+const proxy = await startEgressProxy({ gateways: config.gateways, logger })
+const ids = new ModelIds(config.gateways)
+const catalogue = await buildCatalogue({
+  gateways: config.gateways,
+  defaultModel: config.defaultModel,
+  prices: config.prices,
+  probe: config.probeModels,
+  proxy,
   logger,
 })
 const env = await prepare({
   layout: dirs,
   settings: opencodeSettings({
-    proxyBaseUrl: proxy.baseUrl,
-    defaultModel: config.defaultModel,
-    extraModels: config.extraModels,
-    discoverModels: config.discoverModels,
+    providers: config.gateways.map((g, i) => ({
+      providerID: providerOf(g, i),
+      name: g.name,
+      baseUrl: proxy.baseUrlOf(g.name),
+    })),
+    defaultModel: ids.toRef(config.defaultModel),
+    models: catalogue.models,
     permissionMode: config.permissionMode,
   }),
   users,
@@ -71,8 +82,9 @@ const env = await prepare({
 })
 // Nothing of ours in this process's environment from here on: what is
 // needed was read into config.
-for (const name of ["GATEWAY_API_KEY", "MCP_AUTH_TOKEN"])
-  delete process.env[name]
+for (const name of Object.keys(process.env))
+  if (/^(GATEWAY[0-9]*_API_KEY|MCP_AUTH_TOKEN)$/.test(name))
+    delete process.env[name]
 
 const opencode = await startOpencode({
   bin: config.opencodeBin,
@@ -100,7 +112,9 @@ const backend = opencodeBackend({
   environments,
   version: SERVER_VERSION,
   opencodeVersion: await client.version().catch(() => null),
-  gateway: proxy.state,
+  gateway: proxy.states,
+  ids,
+  catalogue,
 })
 
 if (config.workspaceRepo) {

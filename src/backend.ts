@@ -43,8 +43,9 @@ import {
   type OcSession,
   type OpencodeClient,
 } from "./opencode/client.ts"
-import { budgetOf, type GatewayState } from "./opencode/proxy.ts"
-import { PROVIDER_ID } from "./opencode/settings.ts"
+import { ModelIds } from "./models.ts"
+import type { Catalogue, CatalogueModel } from "./opencode/catalogue.ts"
+import { budgetOf, refusalText, type GatewayState } from "./opencode/proxy.ts"
 import type { Workspaces } from "./workspaces.ts"
 
 /**
@@ -76,7 +77,11 @@ export type BackendOptions = {
   version: string
   opencodeVersion: string | null
   /** What the egress proxy last heard from the gateway (a budget's headers). */
-  gateway?: GatewayState
+  gateway?: Map<string, GatewayState>
+  /** How callers' model ids map to opencode's (one gateway by default). */
+  ids?: ModelIds
+  /** The models worked out at start; opencode's own list without it. */
+  catalogue?: Catalogue
   workspaces: Workspaces
   environments: Environments
   now?: () => number
@@ -124,19 +129,35 @@ function outcomeOf(message: OcMessage): string {
   return message.error?.type ? `error:${message.error.type}` : "error"
 }
 
-/** A failure the gateway is behind, said once, never in its own words. */
+/** The gateway the egress proxy named in a refusal it wrote (proxy.ts refusalText). */
+const PROXY_WORDS =
+  /The gateway ([a-z][a-z0-9-]{0,30}) (?:refused its key|is out of credit|answered 429|failed|could not be reached)/
+
+/**
+ * A failure the gateway is behind, said once in this server's words,
+ * never the gateway's: named after the gateway when the proxy said which.
+ */
 function gatewayProblem(message: OcMessage | undefined): string | null {
   const error = message?.error
   if (!error?.type?.startsWith("provider.")) return null
-  if (
-    error.status === 401 ||
-    error.status === 403 ||
-    error.type === "provider.auth"
-  )
-    return "The model gateway refused the key (401/403): check the gateway API key on the service's page in PCP."
-  if (error.status === 429)
-    return "The model gateway answered 429: a rate limit or budget is spent. It goes on when a new message is sent."
-  return `The model gateway failed (${error.type}${error.status ? ` ${error.status}` : ""}). It goes on when a new message is sent.`
+  const named = PROXY_WORDS.exec(error.message ?? "")?.[1]
+  const status =
+    error.status ?? (error.type === "provider.auth" ? 401 : undefined)
+  const again = " It goes on when a new message is sent."
+  if (status && [401, 402, 403, 429].includes(status))
+    return named
+      ? refusalText(named, status) +
+          (status === 401 || status === 403 ? "" : again)
+      : status === 402
+        ? "The model gateway is out of credit (402): add credit there, or switch to another model." +
+          again
+        : status === 429
+          ? "The model gateway answered 429: a rate limit or budget is spent." +
+            again
+          : "The model gateway refused the key (401/403): check the gateway API key on the service's page in PCP."
+  if (named && /could not be reached/.test(error.message ?? ""))
+    return `The gateway ${named} could not be reached.${again}`
+  return `The model gateway failed (${error.type}${status ? ` ${status}` : ""}).${again}`
 }
 
 /**
@@ -251,10 +272,11 @@ function usageOf(session: OcSession): SessionUsage {
   }
 }
 
-/** A model as callers name it: the gateway's id, without opencode's provider. */
-function modelName(ref: OcModelRef | undefined): string | null {
-  if (!ref) return null
-  return ref.providerID === PROVIDER_ID ? ref.id : `${ref.providerID}/${ref.id}`
+/** A model's name for people, with its price per million tokens. */
+function priceLabel(m: CatalogueModel): string {
+  if (!m.price) return m.label
+  const usd = (n: number) => `$${n.toFixed(2)}`
+  return `${m.label} (${usd(m.price.input)} in / ${usd(m.price.output)} out per 1M tokens)`
 }
 
 /** The tools opencode gives a session (its permission actions), for provider_info. */
@@ -279,6 +301,23 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
     options.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)))
   const pollMs = options.pollMs ?? 500
   const compactWaitMs = options.compactWaitMs ?? 30_000
+  const ids =
+    options.ids ??
+    new ModelIds([
+      { name: "gateway", baseUrl: "", models: [], discover: false },
+    ])
+  const modelName = (ref: OcModelRef | undefined) =>
+    ref ? (ids.fromRef(ref) ?? `${ref.providerID}/${ref.id}`) : null
+
+  /** A refusal the proxy heard lately from the gateway behind a session. */
+  function recentRefusal(session: OcSession): string | null {
+    const gateway = ids.gatewayOf(session.model?.providerID)
+    const refusal = gateway
+      ? options.gateway?.get(gateway.name)?.refusal
+      : undefined
+    if (!gateway || !refusal || now() - refusal.at > 120_000) return null
+    return `${refusalText(gateway.name, refusal.status)} opencode may be trying again${refusal.retryAfter !== null ? ` (the gateway asked for ${refusal.retryAfter} s)` : ""}.`
+  }
 
   /** opencode's failures, in words a caller can act on. */
   async function call<T>(what: () => Promise<T>): Promise<T> {
@@ -410,7 +449,7 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
     if (wait.prompt?.kind === "question")
       return { state: "needs_answer", note: null }
     if ((await client.activeSessions()).has(session.id))
-      return { state: "working", note: wait.note }
+      return { state: "working", note: wait.note ?? recentRefusal(session) }
     const problem = newest?.type === "idle" ? gatewayProblem(newest) : null
     if (problem) return { state: "stalled", note: problem }
     return { state: "waiting", note: wait.note }
@@ -586,8 +625,7 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
     async send(id, message, options = {}) {
       const { priority, model } = options
       await call(async () => {
-        if (model !== undefined)
-          await client.switchModel(id, { id: model, providerID: PROVIDER_ID })
+        if (model !== undefined) await client.switchModel(id, ids.toRef(model))
         if (priority === "later") {
           await client.prompt(id, message, "queue")
           return
@@ -621,9 +659,7 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
         session = await client.createSession({
           title: spec.title,
           location: { directory: prepared.directory },
-          ...(spec.model
-            ? { model: { id: spec.model, providerID: PROVIDER_ID } }
-            : {}),
+          ...(spec.model ? { model: ids.toRef(spec.model) } : {}),
           metadata: {
             ocs: {
               repo: main.repo,
@@ -803,14 +839,12 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
         }
         if (name === "model") {
           // The session's model from its next call: a gateway model id.
-          const model = argument.replace(new RegExp(`^${PROVIDER_ID}/`), "")
+          const model = argument
           if (!MODEL_ID.test(model))
             throw new Refusal(
-              "/model takes a model id, such as /model openai/gpt-5.4-mini.",
+              "/model takes a model id as list_models shows it, such as /model openai/gpt-5.4-mini.",
             )
-          await call(() =>
-            client.switchModel(id, { id: model, providerID: PROVIDER_ID }),
-          )
+          await call(() => client.switchModel(id, ids.toRef(model)))
           return { compacted: null }
         }
         await call(() => client.command(id, name!, rest.join(" ")))
@@ -826,10 +860,17 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
     usage: {
       async tokens(query): Promise<TokenUsage> {
         return call(async () => {
-          const budget = options.gateway ? budgetOf(options.gateway) : null
+          const budgetFor = (providerID: string | undefined) => {
+            const gateway = ids.gatewayOf(providerID)
+            const state = gateway
+              ? options.gateway?.get(gateway.name)
+              : undefined
+            return state ? budgetOf(state) : null
+          }
           if (query.sessionId) {
             const id = backend.sessionId(query.sessionId)
             const session = await client.getSession(id)
+            const budget = budgetFor(session.model?.providerID)
             return {
               scope: "session",
               period_start: iso(session.time.created),
@@ -854,6 +895,8 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
           if (since !== undefined && Number.isNaN(since))
             throw new Refusal("since is an ISO 8601 time.")
           const stats = await client.stats(since)
+          // The main gateway's: the one sessions use unless told otherwise.
+          const budget = budgetFor(ids.toRef("main").providerID)
           return {
             scope: "provider",
             period_start: iso(stats.range.from),
@@ -875,17 +918,36 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
 
     models: {
       async list(): Promise<ModelList> {
+        const catalogue = options.catalogue
+        if (catalogue) {
+          const fallback = ids.fromRef(
+            (await call(() => client.defaultModel())) ?? undefined,
+          )
+          return {
+            models: catalogue.models.map((m) => ({
+              id: m.id,
+              label: priceLabel(m),
+              context_tokens: m.context,
+              tools: m.tools,
+              vision: m.vision,
+              default: m.id === fallback,
+            })),
+            note: catalogue.notes.length
+              ? catalogue.notes.join(" ").slice(0, 2000)
+              : null,
+          }
+        }
         return call(async () => {
           const [models, fallback] = await Promise.all([
             client.models(),
             client.defaultModel(),
           ])
           const ours = models.filter(
-            (m) => m.providerID === PROVIDER_ID && m.enabled,
+            (m) => ids.fromRef(m) !== null && m.enabled,
           )
           return {
             models: ours.map((m) => ({
-              id: m.id,
+              id: ids.fromRef(m)!,
               label: m.name || m.id,
               context_tokens: m.limit?.context || null,
               tools: m.capabilities?.tools ?? null,
@@ -893,7 +955,7 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
                 ? m.capabilities.input.includes("image")
                 : null,
               default:
-                fallback?.providerID === PROVIDER_ID && fallback.id === m.id,
+                fallback?.providerID === m.providerID && fallback.id === m.id,
             })),
             note: ours.length
               ? null
@@ -918,7 +980,7 @@ export const NOTES: SessionBackend["notes"] = {
   answer_permission:
     "An allow runs the tool once; standing rules are the service's PERMISSION_MODE.",
   token_usage:
-    "Tokens are counted by opencode; cost only when the gateway's prices are known (most gateways list none), budget from the gateway's rate-limit headers.",
+    "Tokens are counted by opencode; cost in USD where the model's price is known (from its gateway, or the service's PRICES), budget from the gateway's rate-limit headers.",
 }
 
 /** A worktree name of our own: the time and a few random letters. */

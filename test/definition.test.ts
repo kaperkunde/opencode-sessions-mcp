@@ -3,7 +3,7 @@ import { join } from "node:path"
 
 import { describe, expect, it } from "vitest"
 
-import { loadConfig } from "../src/config.ts"
+import { MORE_GATEWAYS, loadConfig } from "../src/config.ts"
 
 /**
  * docs/pcp-service.yaml is the PCP service definition (pcp_format 6), and
@@ -35,7 +35,14 @@ describe("the PCP service definition", () => {
       "MCP_AUTH_TOKEN",
     ])
       expect(names).toContain(name)
-    for (const name of names) expect(config, name).toContain(`"${name}"`)
+    for (const name of names) {
+      // GATEWAY2_NAME and the rest are read as `${prefix}_NAME`.
+      const more = /^GATEWAY([2-9])_([A-Z_]+)$/.exec(name ?? "")
+      if (more) {
+        expect(Number(more[1]), name).toBeLessThanOrEqual(MORE_GATEWAYS + 1)
+        expect(config, name).toContain(`"${more[2]!}"`)
+      } else expect(config, name).toContain(`"${name}"`)
+    }
   })
 
   it("never passes opencode a password: opencode makes its own", () => {

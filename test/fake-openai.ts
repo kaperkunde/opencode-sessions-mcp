@@ -7,7 +7,17 @@
  *   [[tool:<name> <json arguments>]]  one tool call, then text once the
  *                                     tool's result comes back
  *   [[slow:<ms>]]                     text streamed slowly over <ms>
+ *   "Call the <name> tool…"           that tool, with no arguments (as
+ *                                     the catalogue's probe asks)
+ *   [[status:<code>]]                 the gateway refuses with <code>
+ *                                     (402 out of credit, 429 a limit),
+ *                                     its own words in the body
  *   anything else                     "echo: <the text>"
+ *
+ * With `records`, it is a gateway like Featherless: /v1/models lists each
+ * model with its context, features and pricing, and /v1/models/<id> answers
+ * one model's record (404 for an unknown one). Without, like ORQ: the list
+ * is ids only, and there is no record.
  *
  * Every request is kept in `requests` (headers and body) so a test can
  * check what opencode sent: the key, the model, the tools.
@@ -29,8 +39,18 @@ export interface FakeGateway {
   close(): Promise<void>
 }
 
+/** A model's record, as Featherless serves it. */
+export interface FakeRecord {
+  id: string
+  context_length?: number
+  features?: { tool_use?: boolean; image_input?: boolean }
+  /** USD per million tokens. */
+  price?: { input: number; output: number }
+}
+
 export interface FakeOptions {
   models?: string[]
+  records?: FakeRecord[]
   /** When set, a request without `Bearer <key>` gets a 401. */
   key?: string
   port?: number
@@ -80,6 +100,7 @@ const SUMMARY = [
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 interface Plan {
+  status?: number
   text?: string
   tool?: { name: string; arguments: string }
   slowMs?: number
@@ -96,6 +117,10 @@ const plan = (messages: Message[]): Plan => {
     /summary template/.test(text)
   )
     return { text: SUMMARY }
+  const status = /\[\[status:(\d{3})\]\]/.exec(text)
+  if (status) return { status: Number(status[1]) }
+  const ping = /^Call the ([\w.-]+) tool/.exec(text)
+  if (ping) return { tool: { name: ping[1]!, arguments: "{}" } }
   const tool = /\[\[tool:([\w.-]+) (\{.*?\})\]\]/s.exec(text)
   if (tool) return { tool: { name: tool[1]!, arguments: tool[2]! } }
   const slow = /\[\[slow:(\d+)\]\]/.exec(text)
@@ -107,7 +132,26 @@ const plan = (messages: Message[]): Plan => {
 export const startFakeGateway = async (
   options: FakeOptions = {},
 ): Promise<FakeGateway> => {
-  const models = options.models ?? ["fake/coder", "fake/small"]
+  const models = options.records
+    ? options.records.map((r) => r.id)
+    : (options.models ?? ["fake/coder", "fake/small"])
+  const recordOf = (r: FakeRecord) => ({
+    id: r.id,
+    object: "model",
+    owned_by: "fake",
+    context_length: r.context_length ?? 32768,
+    features: r.features ?? {},
+    ...(r.price
+      ? {
+          pricing: {
+            prompt: r.price.input / 1e6,
+            completion: r.price.output / 1e6,
+            input: r.price.input,
+            output: r.price.output,
+          },
+        }
+      : {}),
+  })
   const requests: FakeRequest[] = []
   let n = 0
   const server: Server = createServer(async (req, res) => {
@@ -130,12 +174,27 @@ export const startFakeGateway = async (
       res.end(JSON.stringify({ error: { message: "bad key", type: "auth" } }))
       return
     }
+    const one = /\/models\/(.+)$/.exec(path)
+    if (req.method === "GET" && one) {
+      const record = options.records?.find(
+        (r) => r.id === decodeURIComponent(one[1]!),
+      )
+      res.writeHead(record ? 200 : 404, { "content-type": "application/json" })
+      res.end(
+        JSON.stringify(
+          record ? recordOf(record) : { error: { message: "not found" } },
+        ),
+      )
+      return
+    }
     if (req.method === "GET" && path.endsWith("/models")) {
       res.writeHead(200, { "content-type": "application/json" })
       res.end(
         JSON.stringify({
           object: "list",
-          data: models.map((id) => ({ id, object: "model", owned_by: "fake" })),
+          data: options.records
+            ? options.records.map(recordOf)
+            : models.map((id) => ({ id, object: "model", owned_by: "fake" })),
         }),
       )
       return
@@ -148,6 +207,22 @@ export const startFakeGateway = async (
     const id = `chatcmpl-${++n}`
     const model = String(body.model ?? models[0])
     const p = plan((body.messages as Message[] | undefined) ?? [])
+    if (p.status) {
+      res.writeHead(p.status, {
+        "content-type": "application/json",
+        ...(p.status === 429 ? { "retry-after": "30" } : {}),
+      })
+      res.end(
+        JSON.stringify({
+          error: {
+            message: "<b>the gateway's own words, never shown</b>",
+            type: p.status === 402 ? "insufficient_quota" : "rate_limit",
+            code: p.status === 402 ? "insufficient_quota" : null,
+          },
+        }),
+      )
+      return
+    }
     const usage = {
       prompt_tokens: 100 + n,
       completion_tokens: 10,

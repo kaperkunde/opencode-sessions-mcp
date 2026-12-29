@@ -1,7 +1,7 @@
 pcp_format: 6
 version: 1
 name: Self-hosted agent sessions (opencode)
-description: "Coding agent sessions you host yourself, on opencode, with the models of any OpenAI-compatible gateway (ORQ, LiteLLM, OpenRouter, or your own Ollama or vLLM): list them, see what one is doing, ask it a side question as /btw does (nothing added to its conversation), send it a message or steer it mid-turn, interrupt it, compact it, answer its permission prompts (an allow names the exact input you approve) and the questions it asks you, archive or rename it, start a new one on a GitHub repository (a clone and a worktree of its own, with an environment's setup script), list the gateway's models and pick one per session or message, see the tokens used (and a gateway budget). As an MCP server with 20 tools: 9 read, 10 write, 1 destructive. The gateway key stays in the service: the agent's shell runs as another user and never sees it."
+description: "Coding agent sessions you host yourself, on opencode, with the models of any OpenAI-compatible gateway (ORQ, Featherless, LiteLLM, OpenRouter, or your own Ollama or vLLM), one or a second beside it: list them, see what one is doing, ask it a side question as /btw does (nothing added to its conversation), send it a message or steer it mid-turn, interrupt it, compact it, answer its permission prompts (an allow names the exact input you approve) and the questions it asks you, archive or rename it, start a new one on a GitHub repository (a clone and a worktree of its own, with an environment's setup script), list the models with their prices and pick one per session or message, see the tokens used, what they cost and a gateway budget. As an MCP server with 20 tools: 9 read, 10 write, 1 destructive. The gateway keys stay in the service: the agent's shell runs as another user and never sees them."
 # The image main published at 0e320fe (signed with cosign, attested); change it with each release.
 image: ghcr.io/kaperkunde/opencode-sessions-mcp@sha256:a4bb603a9f798e95857dafb132c673970634f573ba9ad300c7817ff31939a7a5
 source: ghcr.io/kaperkunde/opencode-sessions-mcp:latest
@@ -14,12 +14,38 @@ env:
     plain: true
   - name: GATEWAY_API_KEY
     description: "The gateway's API key, sent as a bearer token by the service's own proxy only (opencode and the agent never see it). Choose one of your secrets, or type a new one on PCP's page. Leave it unbound for a local gateway that takes no key."
+  - name: GATEWAY_NAME
+    description: "A short lower-case name for the gateway, such as orq, used in messages about it. Leave empty for gateway."
+    plain: true
   - name: DEFAULT_MODEL
-    description: "The model new sessions use, as the gateway names it: openai/gpt-5.4-mini on ORQ, qwen3-coder:30b on Ollama. One with tool calling."
+    description: "The model new sessions use, as the gateway names it (openai/gpt-5.4-mini on ORQ, qwen3-coder:30b on Ollama), or the second gateway's with its name in front (featherless/moonshotai/Kimi-K3). One with tool calling."
     required: true
     plain: true
   - name: MODELS
-    description: "More models a session may switch to with /model, comma-separated, besides what the gateway's /models lists. Leave empty for that list alone."
+    description: "The gateway's models sessions may use, comma-separated, listed whatever its /models says (ORQ's lists only part of what it routes). The ones it lists are added unless DISCOVER_MODELS is off."
+    plain: true
+  - name: DISCOVER_MODELS
+    description: "on (the default) adds the models the gateway's /models lists to MODELS; off lists MODELS and DEFAULT_MODEL alone."
+    plain: true
+  - name: GATEWAY2_NAME
+    description: "Optional, a second gateway: its short lower-case name, such as featherless. Its models' ids start with it (featherless/moonshotai/Kimi-K3), and its requests go to it with its own key."
+    plain: true
+  - name: GATEWAY2_BASE_URL
+    description: "The second gateway's OpenAI-compatible address, such as https://api.featherless.ai/v1."
+    plain: true
+  - name: GATEWAY2_API_KEY
+    description: "The second gateway's API key, held by the service's proxy alone, as GATEWAY_API_KEY is."
+  - name: GATEWAY2_MODELS
+    description: "The second gateway's models sessions may use, comma-separated, as it names them (moonshotai/Kimi-K3). A model it marks as not for tools is left out unless PROBE_MODELS passes it."
+    plain: true
+  - name: GATEWAY2_DISCOVER
+    description: "on adds the tool-capable models the second gateway's /models lists (a long list on Featherless); off (the default) keeps to GATEWAY2_MODELS."
+    plain: true
+  - name: PRICES
+    description: "Optional prices in USD per million tokens, for the list of models and the cost of sessions: model=input/output, comma-separated (anthropic/claude-sonnet-5-6=2/10). A gateway that gives prices (Featherless) needs none."
+    plain: true
+  - name: PROBE_MODELS
+    description: "on tries each model with one small tool call when the service starts, and lists only those that call the tool (DEFAULT_MODEL always). off (the default) tries none."
     plain: true
   - name: PERMISSION_MODE
     description: "What a session asks you before: edits (the default: shell commands, web fetches and files outside its worktree), ask (file edits too), or auto (nothing)."

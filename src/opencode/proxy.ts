@@ -10,10 +10,12 @@ import { Readable } from "node:stream"
 import type { Logger } from "../log.ts"
 
 /**
- * The gateway key never enters opencode. opencode's provider points at
- * this proxy on 127.0.0.1 with a placeholder key; the proxy drops whatever
- * authorization opencode sent, adds `Authorization: Bearer <key>` and
- * passes the request on to the gateway, streaming both ways.
+ * The gateway keys never enter opencode. Each of opencode's providers
+ * points at this proxy on 127.0.0.1 with a placeholder key: the main
+ * gateway at `/v1`, another at `/g/<name>/v1`. The proxy drops whatever
+ * authorization opencode sent, adds `Authorization: Bearer <key>` of the
+ * gateway the path names and passes the request on to it, streaming both
+ * ways.
  *
  * Why: everything in opencode's environment and config reaches the
  * agent's shell (its tools run as opencode's user, with its environment),
@@ -22,10 +24,16 @@ import type { Logger } from "../log.ts"
  *
  * The agent can still send requests through the proxy (it is loopback,
  * and opencode's config names it): it can spend, never read the key. Only
- * the OpenAI-compatible routes opencode uses pass; nothing else does.
+ * the OpenAI-compatible routes opencode uses pass (and a model's own
+ * record, for the catalogue); nothing else does.
  *
- * What it keeps, in memory only: the last status the gateway answered and
- * the rate-limit headers it sent (ORQ's `X-RateLimit-*`), for usage.
+ * A refusal (401, 402, 403, 429) is answered in this proxy's own words,
+ * naming the gateway, so that the session and its caller read which
+ * gateway refused and why, never the gateway's text.
+ *
+ * What it keeps per gateway, in memory only: the last status it answered,
+ * its last refusal, and the rate-limit headers it sent (ORQ's
+ * `X-RateLimit-*`), for usage and status.
  */
 
 const ROUTES = new Set([
@@ -34,11 +42,15 @@ const ROUTES = new Set([
   "POST /responses",
   "POST /completions",
 ])
+/** One model's record (`GET /models/<id>`), as Featherless serves it. */
+const MODEL_RECORD = /^\/models\/[A-Za-z0-9][A-Za-z0-9._:@+/-]{0,199}$/
 const MAX_REQUEST_BYTES = 32 * 1024 * 1024
+const MAX_REFUSAL_BYTES = 64 * 1024
 const UPSTREAM_TIMEOUT_MS = 15 * 60_000
-const PASS_REQUEST = ["content-type", "accept", "accept-encoding"]
+const PASS_REQUEST = ["content-type", "accept"]
+// Not content-encoding: fetch hands the body over decoded.
 const PASS_RESPONSE =
-  /^(content-type|content-encoding|retry-after|x-request-id|x-ratelimit-[a-z0-9-]+)$/
+  /^(content-type|retry-after|x-request-id|x-ratelimit-[a-z0-9-]+)$/
 
 export type GatewayState = {
   lastStatus: number | null
@@ -46,40 +58,124 @@ export type GatewayState = {
   rateLimit: Record<string, string>
   /** When the rate-limit headers above were heard. */
   rateLimitAt: number | null
+  /** Its last refusal, until it answers well again. */
+  refusal?: { status: number; at: number; retryAfter: number | null } | null
 }
 
+export type ProxiedGateway = { name: string; baseUrl: string; apiKey?: string }
+
 export type EgressProxy = {
-  /** What opencode's provider is told: `http://127.0.0.1:<port>/v1`. */
+  /** The main gateway as opencode's provider is told: `http://127.0.0.1:<port>/v1`. */
   baseUrl: string
+  /** Any gateway's: `/v1` for the main one, `/g/<name>/v1` for another. */
+  baseUrlOf(name: string): string
+  /** The main gateway's state. */
   state: GatewayState
+  states: Map<string, GatewayState>
+  /**
+   * This server's own request to a gateway (the catalogue's: its model
+   * list, a model's record, a probe), with its key; JSON both ways,
+   * bounded. Never a route outside the proxy's own.
+   */
+  call(
+    name: string,
+    method: "GET" | "POST",
+    route: string,
+    options?: { body?: unknown; timeoutMs?: number; maxBytes?: number },
+  ): Promise<{ status: number; json: unknown }>
   close(): Promise<void>
 }
 
+/** A refusal in plain words, naming the gateway. */
+export function refusalText(name: string, status: number): string {
+  switch (status) {
+    case 401:
+    case 403:
+      return `The gateway ${name} refused its key (${status}): check its API key on the service's page in PCP.`
+    case 402:
+      return `The gateway ${name} is out of credit (402): add credit there, or switch to another model.`
+    case 429:
+      return `The gateway ${name} answered 429: a rate limit, a concurrency limit or a budget is spent. Try again later, or switch to another model.`
+    default:
+      return `The gateway ${name} failed (${status}).`
+  }
+}
+
+const REFUSALS = new Set([401, 402, 403, 429])
+
+/** The gateway's own short error code, when it is one ("insufficient_quota"). */
+async function codeOf(response: Response): Promise<string | null> {
+  try {
+    const reader = response.body?.getReader()
+    if (!reader) return null
+    let text = ""
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      text += Buffer.from(value).toString("utf8")
+      if (text.length > MAX_REFUSAL_BYTES) {
+        await reader.cancel()
+        return null
+      }
+    }
+    const error = (
+      JSON.parse(text) as { error?: { code?: unknown; type?: unknown } }
+    ).error
+    const code = error?.code ?? error?.type
+    return typeof code === "string" && /^[a-z][a-z0-9_.-]{0,48}$/i.test(code)
+      ? code
+      : null
+  } catch {
+    return null
+  }
+}
+
 export async function startEgressProxy(options: {
-  upstream: string
-  apiKey: string | undefined
+  gateways: ProxiedGateway[]
   logger: Logger
 }): Promise<EgressProxy> {
-  const upstream = options.upstream.replace(/\/+$/, "")
-  const state: GatewayState = {
-    lastStatus: null,
-    lastAt: null,
-    rateLimit: {},
-    rateLimitAt: null,
+  const gateways = options.gateways.map((g) => ({
+    ...g,
+    baseUrl: g.baseUrl.replace(/\/+$/, ""),
+  }))
+  if (gateways.length === 0) throw new Error("no gateway")
+  const states = new Map<string, GatewayState>()
+  for (const g of gateways)
+    states.set(g.name, {
+      lastStatus: null,
+      lastAt: null,
+      rateLimit: {},
+      rateLimitAt: null,
+      refusal: null,
+    })
+
+  /** The gateway a path is for, and the route on it. */
+  function routeOf(
+    path: string,
+  ): { gateway: (typeof gateways)[number]; route: string } | null {
+    if (path.startsWith("/v1/"))
+      return { gateway: gateways[0]!, route: path.slice(3) }
+    const m = /^\/g\/([a-z][a-z0-9-]{0,30})\/v1(\/.*)$/.exec(path)
+    const gateway = m ? gateways.find((g) => g.name === m[1]) : undefined
+    return gateway ? { gateway, route: m![2]! } : null
   }
 
   async function forward(req: IncomingMessage, res: ServerResponse) {
     const target = req.url ?? ""
     const path = target.split("?")[0]!
-    if (!path.startsWith("/v1/") || target.includes("..")) {
+    const routed = target.includes("..") ? null : routeOf(path)
+    if (
+      !routed ||
+      !(
+        ROUTES.has(`${req.method} ${routed.route}`) ||
+        (req.method === "GET" && MODEL_RECORD.test(routed.route))
+      )
+    ) {
       res.writeHead(404).end()
       return
     }
-    const route = path.slice(3)
-    if (!ROUTES.has(`${req.method} ${route}`)) {
-      res.writeHead(404).end()
-      return
-    }
+    const { gateway, route } = routed
+    const state = states.get(gateway.name)!
     const length = Number(req.headers["content-length"] ?? 0)
     if (length > MAX_REQUEST_BYTES) {
       res.writeHead(413).end()
@@ -90,7 +186,7 @@ export async function startEgressProxy(options: {
       const value = req.headers[name]
       if (typeof value === "string") headers.set(name, value)
     }
-    if (options.apiKey) headers.set("authorization", `Bearer ${options.apiKey}`)
+    if (gateway.apiKey) headers.set("authorization", `Bearer ${gateway.apiKey}`)
     const abort = new AbortController()
     const timer = setTimeout(() => abort.abort(), UPSTREAM_TIMEOUT_MS)
     timer.unref()
@@ -106,7 +202,7 @@ export async function startEgressProxy(options: {
           ) as ReadableStream)
         : undefined
     try {
-      const response = await fetch(`${upstream}${route}`, {
+      const response = await fetch(`${gateway.baseUrl}${route}`, {
         method: req.method,
         headers,
         body,
@@ -127,8 +223,33 @@ export async function startEgressProxy(options: {
         state.rateLimit = limits
         state.rateLimitAt = state.lastAt
       }
+      if (response.ok) state.refusal = null
       if (response.status >= 400)
-        options.logger.warn("gateway_status", { status: response.status })
+        options.logger.warn("gateway_status", {
+          gateway: gateway.name,
+          status: response.status,
+        })
+      if (REFUSALS.has(response.status) && route !== "/models") {
+        const retry = Number(response.headers.get("retry-after"))
+        state.refusal = {
+          status: response.status,
+          at: state.lastAt,
+          retryAfter: Number.isFinite(retry) && retry >= 0 ? retry : null,
+        }
+        const code = await codeOf(response)
+        out["content-type"] = "application/json"
+        res.writeHead(response.status, out)
+        res.end(
+          JSON.stringify({
+            error: {
+              message: refusalText(gateway.name, response.status),
+              type: `gateway_${response.status}`,
+              code: code ?? `http_${response.status}`,
+            },
+          }),
+        )
+        return
+      }
       res.writeHead(response.status, out)
       if (!response.body) {
         res.end()
@@ -141,13 +262,13 @@ export async function startEgressProxy(options: {
       stream.on("error", () => res.destroy())
       stream.pipe(res)
     } catch {
-      options.logger.warn("gateway_unreachable")
+      options.logger.warn("gateway_unreachable", { gateway: gateway.name })
       if (!res.headersSent) {
         res.writeHead(502, { "content-type": "application/json" })
         res.end(
           JSON.stringify({
             error: {
-              message: "The gateway could not be reached.",
+              message: `The gateway ${gateway.name} could not be reached.`,
               type: "gateway",
             },
           }),
@@ -158,6 +279,59 @@ export async function startEgressProxy(options: {
     }
   }
 
+  async function call(
+    name: string,
+    method: "GET" | "POST",
+    route: string,
+    options: { body?: unknown; timeoutMs?: number; maxBytes?: number } = {},
+  ): Promise<{ status: number; json: unknown }> {
+    const gateway = gateways.find((g) => g.name === name)
+    if (
+      !gateway ||
+      route.includes("..") ||
+      !(
+        ROUTES.has(`${method} ${route}`) ||
+        (method === "GET" && MODEL_RECORD.test(route))
+      )
+    )
+      throw new Error("not a gateway route")
+    const headers = new Headers({ accept: "application/json" })
+    if (options.body !== undefined)
+      headers.set("content-type", "application/json")
+    if (gateway.apiKey) headers.set("authorization", `Bearer ${gateway.apiKey}`)
+    const response = await fetch(`${gateway.baseUrl}${route}`, {
+      method,
+      headers,
+      body:
+        options.body === undefined ? undefined : JSON.stringify(options.body),
+      redirect: "error",
+      signal: AbortSignal.timeout(options.timeoutMs ?? 15_000),
+    })
+    const state = states.get(name)!
+    state.lastStatus = response.status
+    state.lastAt = Date.now()
+    const max = options.maxBytes ?? 1024 * 1024
+    let text = ""
+    const reader = response.body?.getReader()
+    if (reader)
+      for (;;) {
+        const { value, done } = await reader.read()
+        if (done) break
+        text += Buffer.from(value).toString("utf8")
+        if (text.length > max) {
+          await reader.cancel()
+          throw new Error("answer too long")
+        }
+      }
+    let json: unknown = null
+    try {
+      json = text ? JSON.parse(text) : null
+    } catch {
+      json = null
+    }
+    return { status: response.status, json }
+  }
+
   const server: Server = createServer((req, res) => {
     forward(req, res).catch(() => res.destroy())
   })
@@ -166,9 +340,14 @@ export async function startEgressProxy(options: {
     server.listen(0, "127.0.0.1", () => resolve())
   })
   const { port } = server.address() as AddressInfo
+  const origin = `http://127.0.0.1:${port}`
   return {
-    baseUrl: `http://127.0.0.1:${port}/v1`,
-    state,
+    baseUrl: `${origin}/v1`,
+    baseUrlOf: (name) =>
+      name === gateways[0]!.name ? `${origin}/v1` : `${origin}/g/${name}/v1`,
+    state: states.get(gateways[0]!.name)!,
+    states,
+    call,
     close: () =>
       new Promise((resolve) => {
         server.closeAllConnections()
