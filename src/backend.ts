@@ -647,6 +647,14 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
       return call(() => client.interrupt(id))
     },
 
+    background: {
+      async move(id) {
+        await call(() => client.background(id))
+        // opencode answers nothing: whether anything ran it does not say.
+        return { acknowledged: true, moved: null }
+      },
+    },
+
     async start(spec) {
       const main = spec.repos[0]!
       if (spec.repos.length > 1)
