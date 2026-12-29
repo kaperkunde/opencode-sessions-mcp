@@ -1,0 +1,132 @@
+import { opencodeBackend, workName } from "./backend.ts"
+import { ConfigError, loadConfig } from "./config.ts"
+import { Environments } from "./environments.ts"
+import { createMcpHttpServer } from "./http.ts"
+import { OpencodeClient } from "./opencode/client.ts"
+import {
+  dropTo,
+  isRoot,
+  layout,
+  prepare,
+  startOpencode,
+  waitReady,
+} from "./opencode/process.ts"
+import { startEgressProxy } from "./opencode/proxy.ts"
+import { opencodeSettings } from "./opencode/settings.ts"
+import { createLogger } from "./vendor/agent-sessions/log.ts"
+import { Workspaces } from "./workspaces.ts"
+
+/**
+ * Starts the service: the egress proxy (which alone holds the gateway
+ * key), opencode beside it as the agent's user, then the MCP door as this
+ * server's own user. The order matters: the key and the MCP token are read
+ * while root, opencode gets neither, and root is given up before the first
+ * request is served.
+ */
+
+const logger = createLogger()
+
+let config
+try {
+  config = loadConfig()
+} catch (error) {
+  if (error instanceof ConfigError) {
+    logger.error("config_invalid", { message: error.message })
+    process.exit(2)
+  }
+  throw error
+}
+
+if (!config.authToken)
+  logger.warn("mcp_auth_off", {
+    message: "MCP_AUTH=off: anything that reaches the port can use the tools.",
+  })
+if (!config.gatewayApiKey)
+  logger.warn("gateway_key_unset", {
+    message:
+      "GATEWAY_API_KEY is not set: requests go to the gateway without a key.",
+  })
+
+const dirs = layout(config.dataDir)
+const users = isRoot()
+  ? { agent: config.agentUid, service: config.serviceUid }
+  : undefined
+const proxy = await startEgressProxy({
+  upstream: config.gatewayBaseUrl,
+  apiKey: config.gatewayApiKey,
+  logger,
+})
+const env = await prepare({
+  layout: dirs,
+  settings: opencodeSettings({
+    proxyBaseUrl: proxy.baseUrl,
+    defaultModel: config.defaultModel,
+    extraModels: config.extraModels,
+    discoverModels: config.discoverModels,
+    permissionMode: config.permissionMode,
+  }),
+  users,
+  env: process.env,
+  logger,
+})
+// Nothing of ours in this process's environment from here on: what is
+// needed was read into config.
+for (const name of ["GATEWAY_API_KEY", "MCP_AUTH_TOKEN"])
+  delete process.env[name]
+
+const opencode = await startOpencode({
+  bin: config.opencodeBin,
+  cwd: dirs.workspaces,
+  env,
+  agentUid: users?.agent,
+  logger,
+})
+opencode.child.once("exit", () => {
+  // The engine's restart policy starts the service again.
+  process.exit(1)
+})
+if (users) dropTo(users.service, logger)
+
+const client = new OpencodeClient(opencode.url, opencode.password)
+await waitReady(async () => (await client.defaultModel()) !== null, logger)
+
+const environments = new Environments(dirs.state)
+const workspaces = new Workspaces(client, dirs.workspaces, () =>
+  workName(Date.now()),
+)
+const backend = opencodeBackend({ client, workspaces, environments })
+
+if (config.workspaceRepo) {
+  const repo = config.workspaceRepo
+  // Cloned ahead so the first session starts quickly; a failure only logs.
+  workspaces
+    .warm(repo)
+    .then(() => logger.info("workspace_ready", { repo }))
+    .catch(() => logger.warn("workspace_clone_failed", { repo }))
+}
+
+const server = createMcpHttpServer(
+  config,
+  {
+    backend,
+    healthy: async () => (await client.defaultModel()) !== null,
+  },
+  logger,
+)
+
+server.listen(config.port, config.host, () => {
+  logger.info("listening", {
+    host: config.host,
+    port: config.port,
+    path: config.path,
+  })
+})
+
+function shutdown() {
+  opencode.child.kill("SIGTERM")
+  void proxy.close()
+  server.close(() => process.exit(0))
+  setTimeout(() => process.exit(0), 5000).unref()
+}
+process.on("SIGTERM", shutdown)
+process.on("SIGINT", shutdown)

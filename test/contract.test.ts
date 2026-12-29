@@ -1,0 +1,181 @@
+import { mkdtempSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+import { afterAll, beforeAll } from "vitest"
+
+import { opencodeBackend } from "../src/backend.ts"
+import { Environments } from "../src/environments.ts"
+import { OpencodeClient } from "../src/opencode/client.ts"
+import { Workspaces } from "../src/workspaces.ts"
+import {
+  describeBackend,
+  type Harness,
+  type Sent,
+} from "./contract/contract.ts"
+import { startFakeOpencode, type FakeOpencode } from "./fake-opencode.ts"
+
+/**
+ * The shared backend contract (test/contract/contract.ts, the suite every
+ * Agent Sessions provider passes), against the fake opencode: staging is
+ * what a session would write into opencode's own messages, permissions
+ * and forms.
+ */
+
+let fake: FakeOpencode
+beforeAll(async () => {
+  fake = await startFakeOpencode()
+})
+afterAll(async () => {
+  await fake.close()
+})
+
+type Staged =
+  | { kind: "permission"; input: Record<string, unknown> }
+  | {
+      kind: "question"
+      input: { questions: { question: string }[] }
+    }
+
+function harness(): Harness {
+  fake.sessions.clear()
+  fake.replies.length = 0
+  fake.sent.length = 0
+  const staged = new Map<string, Staged>()
+  const client = new OpencodeClient(fake.url, fake.password)
+  const backend = opencodeBackend({
+    client,
+    workspaces: new Workspaces(client, "/data/workspaces", () => "ocs-test"),
+    environments: new Environments(mkdtempSync(join(tmpdir(), "ocs-env-"))),
+    sleep: async () => {},
+    pollMs: 1,
+    compactWaitMs: 50,
+  })
+  const session = (id: string) => fake.sessions.get(id)!
+  return {
+    backend,
+    addSession: () => fake.addSession().info.id,
+    hear(id, text) {
+      fake.stage(id, { type: "user", text })
+      session(id).active = true
+    },
+    work(id, did) {
+      fake.stage(id, {
+        type: "assistant",
+        content: [
+          { type: "reasoning", text: did.thinking },
+          {
+            type: "tool",
+            id: "call_work",
+            name: "shell",
+            state: {
+              status: "completed",
+              input: { command: did.input },
+              output: did.result,
+            },
+          },
+          { type: "text", text: did.text },
+        ],
+      })
+    },
+    endTurn(id, result) {
+      fake.stage(id, {
+        type: "assistant",
+        content: [{ type: "text", text: result }],
+      })
+      fake.stage(id, { type: "idle", outcome: "succeeded" })
+      session(id).active = false
+    },
+    compacts(id) {
+      fake.stage(id, {
+        type: "compaction",
+        status: "completed",
+        reason: "auto",
+      })
+    },
+    askPermission(id, requestId, tool, input) {
+      const m = fake.stage(id, {
+        type: "assistant",
+        content: [
+          {
+            type: "tool",
+            id: "call_p",
+            name: tool,
+            state: { status: "pending", input },
+          },
+        ],
+      })
+      session(id).permissions.push({
+        id: requestId,
+        sessionID: id,
+        action: tool,
+        resources: [],
+        source: { type: "tool", messageID: m.id, id: "call_p" },
+      })
+      staged.set(requestId, { kind: "permission", input })
+    },
+    askQuestion(id, requestId, input) {
+      const questions = (input.questions as Record<string, unknown>[]).map(
+        ({ multiSelect, ...q }) =>
+          ({ ...q, multiple: multiSelect === true }) as Record<string, unknown>,
+      )
+      const m = fake.stage(id, {
+        type: "assistant",
+        content: [
+          {
+            type: "tool",
+            id: "call_q",
+            name: "question",
+            state: { status: "pending", input: { questions } },
+          },
+        ],
+      })
+      session(id).forms.push({
+        id: requestId,
+        sessionID: id,
+        title: "Questions",
+        metadata: { kind: "question", tool: { messageID: m.id, id: "call_q" } },
+        fields: questions.map((q, i) => ({
+          key: `q${i}`,
+          type: q.multiple ? "multiselect" : "string",
+          title: q.header as string,
+          description: q.question as string,
+          options: (q.options as { label: string }[]).map((o) => ({
+            value: o.label,
+            label: o.label,
+          })),
+          custom: true,
+        })),
+      })
+      staged.set(requestId, {
+        kind: "question",
+        input: input as { questions: { question: string }[] },
+      })
+    },
+    answers() {
+      return fake.replies.map(({ requestId, body }) => {
+        const was = staged.get(requestId)!
+        let response: Sent
+        if (was.kind === "permission")
+          response =
+            body.decision === "once"
+              ? { kind: "allow", input: was.input }
+              : { kind: "deny", message: String(body.message) }
+        else if ("cancel" in body)
+          response = { kind: "deny", message: String(body.cancel) }
+        else {
+          const given = body.answer as Record<string, string>
+          const answers: Record<string, string> = {}
+          was.input.questions.forEach((q, i) => {
+            if (given[`q${i}`] !== undefined)
+              answers[q.question] = given[`q${i}`]!
+          })
+          response = { kind: "allow", input: { ...was.input, answers } }
+        }
+        return { requestId, response }
+      })
+    },
+  }
+}
+
+describeBackend("opencode (fake server)", harness)

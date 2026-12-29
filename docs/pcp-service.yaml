@@ -1,0 +1,55 @@
+pcp_format: 6
+version: 1
+name: Self-hosted agent sessions (opencode)
+description: "Coding agent sessions you host yourself, on opencode, with the models of any OpenAI-compatible gateway (ORQ, LiteLLM, OpenRouter, or your own Ollama or vLLM): list them, see what one is doing, ask it a side question as /btw does (nothing added to its conversation), send it a message or steer it mid-turn, interrupt it, compact it, answer its permission prompts (an allow names the exact input you approve) and the questions it asks you, archive or rename it, start a new one on a GitHub repository (a clone and a worktree of its own, with an environment's setup script), switch its model with /model. As an MCP server with 17 tools: 6 read, 10 write, 1 destructive. The gateway key stays in the service: the agent's shell runs as another user and never sees it."
+# Filled in by the first image publish (the image workflow's summary names the digest).
+image: ghcr.io/kaperkunde/opencode-sessions-mcp@sha256:PENDING_FIRST_PUBLISH
+source: ghcr.io/kaperkunde/opencode-sessions-mcp:latest
+ports:
+  - container: 8080
+env:
+  - name: GATEWAY_BASE_URL
+    description: "The gateway's OpenAI-compatible address, up to /v1 or its equivalent: https://my.orq.ai/v3/router for ORQ, http://<host>:11434/v1 for Ollama, http://<host>:8000/v1 for vLLM."
+    required: true
+    plain: true
+  - name: GATEWAY_API_KEY
+    description: "The gateway's API key, sent as a bearer token by the service's own proxy only (opencode and the agent never see it). Choose one of your secrets, or type a new one on PCP's page. Leave it unbound for a local gateway that takes no key."
+  - name: DEFAULT_MODEL
+    description: "The model new sessions use, as the gateway names it: openai/gpt-5.4-mini on ORQ, qwen3-coder:30b on Ollama. One with tool calling."
+    required: true
+    plain: true
+  - name: MODELS
+    description: "More models a session may switch to with /model, comma-separated, besides what the gateway's /models lists. Leave empty for that list alone."
+    plain: true
+  - name: PERMISSION_MODE
+    description: "What a session asks you before: edits (the default: shell commands, web fetches and files outside its worktree), ask (file edits too), or auto (nothing)."
+    plain: true
+    value: edits
+  - name: WORKSPACE_REPO
+    description: "A GitHub repository (owner/name) cloned when the service starts, so its first session starts quickly. Optional."
+    plain: true
+  - name: MCP_AUTH_TOKEN
+    description: The token PCP sends to the service on every call, so nothing else on the server can use it. PCP makes it, a long random one, when it launches the service.
+    required: true
+    generated: true
+  - name: MCP_ALLOWED_HOSTS
+    description: Only if you publish it on an address of your network rather than 127.0.0.1, type that address and port (192.0.2.10:8080). Leave empty otherwise.
+    plain: true
+volumes:
+  - name: data
+    path: /data
+files:
+  volume: data
+  path: /data/workspaces/files
+health:
+  kind: http
+  port: 8080
+  path: /health
+registers:
+  kind: mcp
+  port: 8080
+  path: /mcp
+  auth:
+    env: MCP_AUTH_TOKEN
+    header: Authorization
+    template: Bearer {{secret}}
