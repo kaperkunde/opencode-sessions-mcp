@@ -57,6 +57,8 @@ export interface FakeOptions {
   noTools?: string[]
   /** Every completion answers this status (402: out of credit). */
   status?: number
+  /** A model's completions answer 429 this many times first. */
+  busy?: Record<string, number>
   /** When set, a request without `Bearer <key>` gets a 401. */
   key?: string
   port?: number
@@ -230,15 +232,19 @@ export const startFakeGateway = async (
     }
     const id = `chatcmpl-${++n}`
     const model = String(body.model ?? models[0])
+    const left = options.busy?.[model] ?? 0
+    if (left > 0) options.busy![model] = left - 1
     const p: Plan = options.status
       ? { status: options.status }
-      : options.noTools?.includes(String(body.model))
-        ? { text: "I cannot call tools." }
-        : plan((body.messages as Message[] | undefined) ?? [])
+      : left > 0
+        ? { status: 429 }
+        : options.noTools?.includes(String(body.model))
+          ? { text: "I cannot call tools." }
+          : plan((body.messages as Message[] | undefined) ?? [])
     if (p.status) {
       res.writeHead(p.status, {
         "content-type": "application/json",
-        ...(p.status === 429 ? { "retry-after": "30" } : {}),
+        ...(p.status === 429 ? { "retry-after": left > 0 ? "2" : "30" } : {}),
       })
       res.end(
         JSON.stringify({

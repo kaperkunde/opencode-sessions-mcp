@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import type { Gateway } from "../src/config.ts"
 import { createLogger } from "../src/log.ts"
 import {
+  LATER_DELAYS_MS,
   PROBE_MAX_TOKENS,
   ProbeCache,
   buildCatalogue,
@@ -276,6 +277,76 @@ describe("the catalogue", () => {
       await p.close()
       await broke.close()
     }
+  })
+})
+
+describe("a probe answered 429", () => {
+  const run = async (busy: Record<string, number>) => {
+    // Neither is marked for tools: only a passed probe lists them.
+    const g = await startFakeGateway({
+      key: "k",
+      busy,
+      records: ["a/main", "b/slow", "c/fine"].map((id) => ({
+        id,
+        features: {},
+      })),
+    })
+    const gw: Gateway = {
+      name: "gateway",
+      baseUrl: g.url,
+      apiKey: "k",
+      models: ["a/main", "b/slow", "c/fine"],
+      discover: false,
+    }
+    const p = await startEgressProxy({ gateways: [gw], logger })
+    const waits: number[] = []
+    const catalogue = await buildCatalogue({
+      gateways: [gw],
+      defaultModel: "a/main",
+      prices: {},
+      probe: true,
+      proxy: p,
+      logger,
+      probeCache: new ProbeCache(null),
+      wait: async (ms) => void waits.push(ms),
+    })
+    const close = async () => {
+      await p.close()
+      await g.close()
+    }
+    return { ...catalogue, waits, close, g }
+  }
+  const ids = (models: { id: string }[]) => models.map((m) => m.id)
+
+  it("is made again, after Retry-After at least", async () => {
+    const c = await run({ "b/slow": 2 })
+    expect(ids(c.models)).toEqual(["a/main", "b/slow", "c/fine"])
+    // The fake's Retry-After is 2 s: more than the first wait, less than the second.
+    expect(c.waits).toEqual([2000, 3000])
+    expect(c.pending).toEqual([])
+    await c.close()
+  })
+
+  it("leaves a model for later, then lists it once it passes", async () => {
+    const c = await run({ "b/slow": 4 })
+    expect(ids(c.models)).toEqual(["a/main", "c/fine"])
+    expect(ids(c.pending)).toEqual(["b/slow"])
+    expect(c.notes.join(" ")).toContain("b/slow: left out for now")
+    await c.retry()
+    expect(ids(c.models)).toEqual(["a/main", "b/slow", "c/fine"])
+    expect(c.models[1]).toMatchObject({ probe: "passed", tools: true })
+    expect(c.pending).toEqual([])
+    expect(c.notes.join(" ")).not.toContain("b/slow: left out")
+    await c.close()
+  })
+
+  it("gives up in the end, a few hours on", async () => {
+    const c = await run({ "b/slow": 1000 })
+    await c.retry()
+    expect(ids(c.pending)).toEqual(["b/slow"])
+    expect(c.waits.slice(2)).toEqual(LATER_DELAYS_MS)
+    expect(c.notes.join(" ")).toContain("when the service restarts")
+    await c.close()
   })
 })
 

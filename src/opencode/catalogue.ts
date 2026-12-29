@@ -25,7 +25,9 @@ import type { EgressProxy } from "./proxy.ts"
  *   left out if it does not call the tool.
  *
  * A model a gateway marks as not for tools is left out unless a probe
- * passes. Prices come from PRICES first, else the gateway's record; limits
+ * passes. A 429 (a rate limit, a model still loading) is tried again a few
+ * times, within a bound, so the start is not held up; a model left out for
+ * want of an answer is `pending`, and `retry` tries it again later. Prices come from PRICES first, else the gateway's record; limits
  * from MODEL_LIMITS first, else the record, else a safe default, the
  * output capped so that a prompt and its answer fit (`limitsOf`).
  */
@@ -56,6 +58,14 @@ export type Catalogue = {
   models: CatalogueModel[]
   /** What was left out, and why, in a line each. */
   notes: string[]
+  /**
+   * Left out because they could not be tried. opencode's config has them all
+   * the same (it cannot be rewritten once the service runs), so one that
+   * passes later only has to move into `models`.
+   */
+  pending: CatalogueModel[]
+  /** Tries the pending ones again, over hours; resolves when done with them. */
+  retry(): Promise<void>
 }
 
 /** At most this many models a gateway's /models adds. */
@@ -64,6 +74,23 @@ const RECORD_TIMEOUT_MS = 10_000
 const LIST_TIMEOUT_MS = 20_000
 const PROBE_TIMEOUT_MS = 30_000
 const AT_ONCE = 4
+/** Probes at once on one gateway: each may have its own concurrency limit. */
+const PROBES_PER_GATEWAY = 2
+/** Waits before a probe answered 429 is made again at start. */
+const RETRY_DELAYS_MS = [1_000, 3_000]
+/** A Retry-After longer than this is left to the background. */
+const MAX_RETRY_WAIT_MS = 5_000
+/** After this many models still 429, a gateway's rest are not tried. */
+const LIMITED_MODELS = 3
+/** No probe is made again at start after this long. */
+const RETRY_WINDOW_MS = 15_000
+/** When the pending models are tried again, each after the one before. */
+export const LATER_DELAYS_MS = [1, 2, 5, 10, 30, 60, 60, 60].map(
+  (minutes) => minutes * 60_000,
+)
+
+const sleep = (ms: number) =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms).unref())
 /** A probe asks for no more: one tool call with no arguments fits. */
 export const PROBE_MAX_TOKENS = 16
 
@@ -178,12 +205,12 @@ function infoOf(record: Record_ | undefined) {
   }
 }
 
-/** At most AT_ONCE of a kind of work at once, across every gateway. */
-function limiter() {
+/** At most `atOnce` of a kind of work at once. */
+function limiter(atOnce: number) {
   let running = 0
   const waiting: (() => void)[] = []
   return async <T>(work: () => Promise<T>): Promise<T> => {
-    while (running >= AT_ONCE) await new Promise<void>((r) => waiting.push(r))
+    while (running >= atOnce) await new Promise<void>((r) => waiting.push(r))
     running++
     try {
       return await work()
@@ -271,14 +298,23 @@ export async function buildCatalogue(input: {
   proxy: Pick<EgressProxy, "call">
   logger: Logger
   probeCache?: ProbeCache
+  /** Waits, replaced in tests. */
+  wait?: (ms: number) => Promise<void>
 }): Promise<Catalogue> {
   const ids = new ModelIds(input.gateways)
   const notes: string[] = []
   const models: CatalogueModel[] = []
   const fallback = ids.route(input.defaultModel)
-  const probes = limiter()
+  const wait = input.wait ?? sleep
+  const limiters = new Map(
+    input.gateways.map((g) => [g.name, limiter(PROBES_PER_GATEWAY)]),
+  )
+  const started = Date.now()
+  const pending: CatalogueModel[] = []
+  /** Models a gateway still answered 429 for, after their retries. */
+  const limited = new Map<string, number>()
   const cache = input.probeCache ?? new ProbeCache()
-  /** Gateways that refused a probe: the rest of theirs go untried. */
+  /** Gateways that refused their key or credit: the rest go untried. */
   const refused = new Map<string, number>()
 
   await Promise.all(
@@ -352,6 +388,36 @@ export async function buildCatalogue(input: {
         }
       })
 
+      /** A probe, made again after a 429 while the start allows it. */
+      const tried = async (model: string) => {
+        for (let attempt = 0; ; attempt++) {
+          // Asked again under the limit: a refusal may have come since.
+          const found = await limiters.get(gateway.name)!(
+            async (): ReturnType<typeof probeModel> => {
+              const status = refused.get(gateway.name)
+              return status !== undefined
+                ? { refused: status }
+                : probeModel(input.proxy, gateway.name, model)
+            },
+          )
+          if (
+            typeof found !== "object" ||
+            found.refused !== 429 ||
+            refused.has(gateway.name)
+          )
+            return found
+          const delay = RETRY_DELAYS_MS[attempt]
+          const ms = Math.max(delay ?? 0, (found.retryAfter ?? 0) * 1000)
+          if (
+            delay === undefined ||
+            ms > MAX_RETRY_WAIT_MS ||
+            Date.now() - started + ms > RETRY_WINDOW_MS
+          )
+            return found
+          await wait(ms)
+        }
+      }
+
       await eachLimited([...candidates.entries()], async ([model, c]) => {
         const id = callerId(model)
         const info = infoOf(c.record)
@@ -360,21 +426,22 @@ export async function buildCatalogue(input: {
           const key = ProbeCache.key(gateway, model)
           let result = cache.get(key) ?? null
           if (!result && !refused.has(gateway.name)) {
-            // Asked again under the limit: a refusal may have come since.
-            const found = await probes(() =>
-              refused.has(gateway.name)
-                ? Promise.resolve({ refused: refused.get(gateway.name)! })
-                : probeModel(input.proxy, gateway.name, model),
-            )
+            const found = await tried(model)
             if (found === "passed" || found === "failed") {
+              limited.delete(gateway.name)
               cache.set(key, found)
               result = found
             } else if (found === "inconclusive") probe = "inconclusive"
-            else if (!refused.has(gateway.name)) {
-              refused.set(gateway.name, found.refused)
-              notes.push(
-                `${gateway.name} ${REFUSAL_WORDS[found.refused] ?? `answered ${found.refused}`} when its models were tried: they are listed untried.`,
-              )
+            else {
+              probe = "refused"
+              // A 429 may be one model's alone: the others are still tried,
+              // until several in a row have answered so.
+              const count = (limited.get(gateway.name) ?? 0) + 1
+              if (found.refused === 429) limited.set(gateway.name, count)
+              if (found.refused !== 429 || count >= LIMITED_MODELS)
+                refused.set(gateway.name, found.refused)
+              const note = `${gateway.name} ${REFUSAL_WORDS[found.refused] ?? `answered ${found.refused}`} when its models were tried: they are listed untried.`
+              if (!notes.includes(note)) notes.push(note)
             }
           }
           if (!result && !probe && refused.has(gateway.name)) probe = "refused"
@@ -391,21 +458,24 @@ export async function buildCatalogue(input: {
             )
           }
         }
+        const untried = probe === "refused" || probe === "inconclusive"
+        let into = models
         if (probe !== "passed" && info.tools === false) {
           if (id !== input.defaultModel) {
             notes.push(
-              input.probe
-                ? `${id}: left out, ${gateway.name} does not mark it for tool use and it could not be tried.`
-                : `${id}: left out, ${gateway.name} does not mark it for tool use (PROBE_MODELS=on tries it).`,
+              !input.probe
+                ? `${id}: left out, ${gateway.name} does not mark it for tool use (PROBE_MODELS=on tries it).`
+                : `${id}: left out for now, ${gateway.name} does not mark it for tool use and it could not be tried; it is tried again later.`,
             )
-            return
-          }
-          notes.push(
-            `${id} (DEFAULT_MODEL): ${gateway.name} does not mark it for tool use; it is offered all the same.`,
-          )
+            if (!untried) return
+            into = pending
+          } else
+            notes.push(
+              `${id} (DEFAULT_MODEL): ${gateway.name} does not mark it for tool use; it is offered all the same.`,
+            )
         }
         const limits = limitsOf(input.limits?.[id], info)
-        models.push({
+        into.push({
           id,
           gateway: gateway.name,
           model,
@@ -444,7 +514,45 @@ export async function buildCatalogue(input: {
     )
   for (const note of notes) input.logger.info("catalogue", { note })
   input.logger.info("catalogue_ready", { models: models.length })
-  return { models, notes }
+  /** A model that passed, or did not, is no longer pending. */
+  async function again(model: CatalogueModel): Promise<void> {
+    const gateway = input.gateways.find((g) => g.name === model.gateway)!
+    const found = await probeModel(input.proxy, gateway.name, model.model)
+    if (found !== "passed" && found !== "failed") return
+    cache.set(ProbeCache.key(gateway, model.model), found)
+    pending.splice(pending.indexOf(model), 1)
+    const left = notes.findIndex((n) =>
+      n.startsWith(`${model.id}: left out for now`),
+    )
+    if (found === "failed") {
+      notes[left] =
+        `${model.id}: left out, it did not call a tool when tried (PROBE_MODELS).`
+    } else {
+      notes.splice(left, 1)
+      models.push({ ...model, tools: true, probe: "passed" })
+      models.sort((a, b) => order(a).localeCompare(order(b)))
+    }
+    input.logger.info("catalogue_tried_later", {
+      model: model.id,
+      result: found,
+    })
+  }
+
+  async function retry(): Promise<void> {
+    for (const delay of LATER_DELAYS_MS) {
+      if (!pending.length) return
+      await wait(delay)
+      // One at a time: nothing waits for these.
+      for (const model of [...pending]) await again(model)
+    }
+    for (const [i, note] of notes.entries())
+      notes[i] = note.replace(
+        "it is tried again later.",
+        "it is tried again when the service restarts.",
+      )
+  }
+
+  return { models, notes, pending, retry }
 }
 
 /**
@@ -457,9 +565,14 @@ export async function probeModel(
   proxy: Pick<EgressProxy, "call">,
   gateway: string,
   model: string,
-): Promise<"passed" | "failed" | "inconclusive" | { refused: number }> {
+): Promise<
+  | "passed"
+  | "failed"
+  | "inconclusive"
+  | { refused: number; retryAfter?: number | null }
+> {
   try {
-    const { status, json } = await proxy.call(
+    const { status, json, retryAfter } = await proxy.call(
       gateway,
       "POST",
       "/chat/completions",
@@ -483,7 +596,8 @@ export async function probeModel(
         },
       },
     )
-    if ([401, 402, 403, 429].includes(status)) return { refused: status }
+    if ([401, 402, 403, 429].includes(status))
+      return { refused: status, retryAfter }
     if (status >= 500 || status === 408) return "inconclusive"
     if (status !== 200) return "failed"
     const choice = (

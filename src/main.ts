@@ -78,7 +78,7 @@ const env = await prepare({
       baseUrl: proxy.baseUrlOf(g.name),
     })),
     defaultModel: ids.toRef(config.defaultModel),
-    models: catalogue.models,
+    models: [...catalogue.models, ...catalogue.pending],
     permissionMode: config.permissionMode,
     pcpUrl: proxy.mcpUrl,
   }),
@@ -104,6 +104,10 @@ opencode.child.once("exit", () => {
   process.exit(1)
 })
 if (users) dropTo(users.service, logger)
+// Models that could not be tried yet (PROBE_MODELS), without holding the start.
+catalogue
+  .retry()
+  .catch(() => logger.warn("catalogue_retry_failed", { message: "gave up" }))
 
 const client = new OpencodeClient(opencode.url, opencode.password)
 await waitReady(async () => (await client.defaultModel()) !== null, logger)
