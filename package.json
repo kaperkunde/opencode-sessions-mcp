@@ -19,7 +19,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@kaperkunde/agent-sessions": "file:../../../tmp/claude-0/s/269292108327/scratchpad/pkgs/kaperkunde-agent-sessions-0.0.0.tgz",
+    "@kaperkunde/agent-sessions": "^0.1.0",
     "@modelcontextprotocol/server": "2.6.0",
     "zod": "4.6.7"
   },

@@ -1,3 +1,6 @@
 # Not a workspace: this file holds pnpm's settings for the one package.
-# New third-party releases wait a day before they are taken.
+# New third-party releases wait a day before they are taken; Kaperkunde's
+# own packages do not (as in PCP).
 minimumReleaseAge: 1440
+minimumReleaseAgeExclude:
+  - "@kaperkunde/*"
