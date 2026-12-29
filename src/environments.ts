@@ -1,13 +1,13 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 
-import { Refusal } from "./vendor/agent-sessions/core/errors.ts"
-import type {
-  Environment,
-  EnvironmentSpec,
-  MadeEnvironment,
-  Tool,
-} from "./vendor/agent-sessions/core/types.ts"
+import {
+  Refusal,
+  type Environment,
+  type EnvironmentSpec,
+  type MadeEnvironment,
+  type Tool,
+} from "@kaperkunde/agent-sessions"
 
 /**
  * Environments of a self-hosted provider are workspace templates: a setup

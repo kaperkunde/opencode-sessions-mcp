@@ -54,6 +54,34 @@ jobs:
       - name: Build
         run: pnpm build
 
+  pcp-definition:
+    # docs/pcp-service.yaml through PCP's own parser of a service document,
+    # from PCP's develop branch (scripts/check-pcp-definition.sh).
+    name: PCP reads docs/pcp-service.yaml
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: kaperkunde/pcp
+          ref: develop
+          path: .pcp
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+      - name: PCP's dependencies and Prisma client
+        working-directory: .pcp
+        run: |
+          npm install -g --no-update-notifier "$(node -p 'require("./package.json").packageManager')"
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm db:generate
+      - name: Check
+        run: scripts/check-pcp-definition.sh .pcp
+
   image:
     name: container image (not pushed)
     runs-on: ubuntu-latest

@@ -6,9 +6,12 @@ any OpenAI-compatible gateway: ORQ, LiteLLM, OpenRouter, or your own Ollama or
 vLLM. It serves the same MCP tools as
 [claude-sessions-mcp](https://github.com/kaperkunde/claude-sessions-mcp), so
 whatever drives Claude Code sessions (PCP, Kaido) drives these the same way.
-It is a provider of the Agent Sessions protocol (ACP and Kaperkunde's
-extension); the provider-neutral core is in `src/vendor/agent-sessions/` until
-`@kaperkunde/agent-sessions` is released.
+It is a provider of the Agent Sessions protocol (`agent-sessions/0`, ACP and
+Kaperkunde's extension) through
+[`@kaperkunde/agent-sessions`](https://github.com/kaperkunde/common-public/tree/main/packages/agent-sessions):
+this repository implements its `SessionBackend` over opencode (`src/backend.ts`),
+and the package serves the MCP tools and the plain-HTTP door, and checks the
+backend in the tests (`describeBackend`, `describeProfile("self_hosted")`).
 
 ## How it is built
 
@@ -30,42 +33,52 @@ PCP ──MCP──▶ :8080 this server (uid 10001)
 
 ## Tools
 
-17 tools: 6 read, 10 write, 1 destructive, named as claude-sessions-mcp's.
+20 tools: 9 read, 10 write, 1 destructive, the package's (named as
+claude-sessions-mcp's). Where opencode differs, the tool's description says so
+(the backend's `notes`).
 
 | Tool                                                               | Tier        |
 | ------------------------------------------------------------------ | ----------- |
+| `provider_info` (capabilities, limits, opencode as the harness)    | Read        |
 | `list_sessions`, `get_session`, `session_status`                   | Read        |
 | `ask_session`, `get_answer` (a side question, as /btw)             | Read        |
-| `list_environments`                                                | Read        |
-| `send_message`, `interrupt_session`, `compact_session`             | Write       |
-| `answer_permission`, `answer_question`                             | Write       |
-| `start_session`, `create_environment`                              | Write       |
+| `list_environments`, `list_models`, `token_usage`                  | Read        |
+| `send_message` (with `priority` and `model`), `interrupt_session`  | Write       |
+| `compact_session`, `answer_permission`, `answer_question`          | Write       |
+| `start_session` (with `model`), `create_environment`               | Write       |
 | `archive_session`, `unarchive_session`, `rename_session`           | Write       |
 | `run_command` (`/compact`, `/model <id>`, opencode's own commands) | Destructive |
+
+The same operations are served as plain HTTP at `/api/sessions-v0/…` (the
+package's OpenAPI door, `openapi.yaml` in the package), behind the same token.
+The ACP door (`@kaperkunde/agent-sessions/acp`) speaks over standard input and
+output, so it is not served from this container; an ACP client runs it beside
+itself against this service.
 
 ## Capabilities
 
 Each checked against opencode 2.7.0 and a fake gateway (`test/live`).
 
-| What                      | How                                                                                                                                                                                                        | Status             |
-| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ |
-| list, get                 | `GET /api/session` (cursor, archived filter), `GET /api/session/:id`                                                                                                                                       | native             |
-| status, events, cursor    | `GET /api/session/:id/message` (paged, durable), `GET /api/session/active`, pending permission and form lists; a turn's end is opencode's `idle` message                                                   | native             |
-| btw (`ask_session`)       | `POST /api/experimental/session/:id/side`: a side thread forked from the context, kept out of the conversation and the list; its `handoff` tool is denied by config                                        | native             |
-| send, priority            | `POST …/prompt` with `delivery`: `later` queues, `next` steers (before the next model call), `now` steers and interrupts with `resume=true`                                                                | native             |
-| interrupt                 | `POST …/interrupt`                                                                                                                                                                                         | native             |
-| compact                   | `POST …/compact`, waited for in the messages; takes no instructions                                                                                                                                        | native             |
-| permission reply          | `POST …/permission/:id/reply` with `once` or `reject` (never `always`: standing rules are the owner's, in config); the input shown is the tool part's                                                      | native             |
-| questions                 | the `question` tool's form: `POST …/form/:id/reply`, or `DELETE` to decline                                                                                                                                | native             |
-| model per session         | `POST …/model` (`run_command "/model <id>"`); applies from the next call                                                                                                                                   | native             |
-| token usage, cost         | per message and session (`tokens`, `cost`) and `GET /api/experimental/session/stats`; cost is 0 unless the gateway or config gives prices (ORQ's `/models` gives none). Not yet served by a tool (Phase 2) | native, not served |
-| plan usage (`plan_usage`) | opencode's usage limits cover its own Console only; a gateway's budget shows in its `X-RateLimit-*` headers, which the proxy keeps                                                                         | unsupported        |
-| archive, rename           | `PATCH /api/session/:id`                                                                                                                                                                                   | native             |
-| several sessions          | one opencode, many sessions at once                                                                                                                                                                        | native             |
-| start, workspaces         | clone (git, once per repository) → `POST /api/worktree` (runs the project's setup script) → a branch `ocs/<name>` → `POST /api/session` in it → the task                                                   | emulated           |
-| environments              | workspace templates kept by this server: a setup script and a toolchain check; network is the container's                                                                                                  | emulated           |
-| extra repositories        | refused for now                                                                                                                                                                                            | unsupported        |
-| connectors                | not given to self-hosted sessions yet                                                                                                                                                                      | unsupported        |
+| What                      | How                                                                                                                                                                                                                                                         | Status      |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| list, get                 | `GET /api/session` (cursor, archived filter), `GET /api/session/:id`                                                                                                                                                                                        | native      |
+| status, events, cursor    | `GET /api/session/:id/message` (paged, durable), `GET /api/session/active`, pending permission and form lists; a turn's end is opencode's `idle` message                                                                                                    | native      |
+| btw (`ask_session`)       | `POST /api/experimental/session/:id/side`: a side thread forked from the context, kept out of the conversation and the list; its `handoff` tool is denied by config                                                                                         | native      |
+| send, priority            | `POST …/prompt` with `delivery`: `later` queues, `next` steers (before the next model call), `now` steers and interrupts with `resume=true`                                                                                                                 | native      |
+| interrupt                 | `POST …/interrupt`                                                                                                                                                                                                                                          | native      |
+| compact                   | `POST …/compact`, waited for in the messages; takes no instructions                                                                                                                                                                                         | native      |
+| permission reply          | `POST …/permission/:id/reply` with `once` or `reject` (never `always`: standing rules are the owner's, in config); the input shown is the tool part's                                                                                                       | native      |
+| questions                 | the `question` tool's form: `POST …/form/:id/reply`, or `DELETE` to decline                                                                                                                                                                                 | native      |
+| models                    | `list_models` from `GET /api/model` (the gateway's provider only) and `/api/model/default`; `model` on start (`POST /api/session`) and send, or `run_command "/model <id>"` (`POST …/model`), from the next call                                            | native      |
+| token usage, cost         | `token_usage`: a session's `tokens` and `cost`, or `GET /api/experimental/session/stats` over all; cost is null unless opencode has prices (ORQ's `/models` gives none); `budget` from the gateway's `X-RateLimit-*-Cost`/`-Tokens` headers the proxy keeps | native      |
+| context use               | `session_status.context` from `GET /api/experimental/session/:id/context/usage` (null if that fails)                                                                                                                                                        | native      |
+| plan usage (`plan_usage`) | opencode's usage limits cover its own Console only; a gateway's budget shows in its `X-RateLimit-*` headers, which the proxy keeps                                                                                                                          | unsupported |
+| archive, rename           | `PATCH /api/session/:id`                                                                                                                                                                                                                                    | native      |
+| several sessions          | one opencode, many sessions at once                                                                                                                                                                                                                         | native      |
+| start, workspaces         | clone (git, once per repository) → `POST /api/worktree` (runs the project's setup script) → a branch `ocs/<name>` → `POST /api/session` in it → the task                                                                                                    | emulated    |
+| environments              | workspace templates kept by this server: a setup script and a toolchain check; network is the container's                                                                                                                                                   | emulated    |
+| extra repositories        | refused for now                                                                                                                                                                                                                                             | unsupported |
+| connectors                | not given to self-hosted sessions yet                                                                                                                                                                                                                       | unsupported |
 
 ## Setup
 
@@ -176,10 +189,15 @@ scripts/fetch-opencode.sh          # the pinned opencode, for the live tests
 pnpm lint && pnpm format:check && pnpm typecheck && pnpm test && pnpm build
 ```
 
-`test/contract.test.ts` runs the shared backend contract against a fake
-opencode; `test/live` runs every flow against the real binary and a fake
+`test/contract.test.ts` runs the package's conformance suite
+(`describeBackend`, `describeProfile("self_hosted")`) against a fake opencode;
+`test/live` runs every flow against the real binary and a fake
 OpenAI-compatible gateway (`test/fake-openai.ts`). Nothing reaches a real
 model. Set `OCS_LIVE_CLONE=0` to skip the one test that clones from GitHub.
+
+`scripts/check-pcp-definition.sh <pcp checkout>` reads `docs/pcp-service.yaml`
+with PCP's own parser of a service document (CI's `pcp-definition` job runs it
+against PCP's `develop`); with `PCP_CHECKOUT` set, `pnpm test` runs it too.
 
 ### After an opencode update
 

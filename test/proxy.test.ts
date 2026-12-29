@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
 import { startEgressProxy, type EgressProxy } from "../src/opencode/proxy.ts"
-import { createLogger } from "../src/vendor/agent-sessions/log.ts"
+import { createLogger } from "../src/log.ts"
 import { startFakeGateway, type FakeGateway } from "./fake-openai.ts"
 
 let gateway: FakeGateway

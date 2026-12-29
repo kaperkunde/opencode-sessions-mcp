@@ -1,7 +1,7 @@
 import { opencodeBackend, workName } from "./backend.ts"
 import { ConfigError, loadConfig } from "./config.ts"
 import { Environments } from "./environments.ts"
-import { createMcpHttpServer } from "./http.ts"
+import { SERVER_VERSION, createMcpHttpServer } from "./http.ts"
 import { OpencodeClient } from "./opencode/client.ts"
 import {
   dropTo,
@@ -13,7 +13,7 @@ import {
 } from "./opencode/process.ts"
 import { startEgressProxy } from "./opencode/proxy.ts"
 import { opencodeSettings } from "./opencode/settings.ts"
-import { createLogger } from "./vendor/agent-sessions/log.ts"
+import { createLogger } from "./log.ts"
 import { Workspaces } from "./workspaces.ts"
 
 /**
@@ -94,7 +94,14 @@ const environments = new Environments(dirs.state)
 const workspaces = new Workspaces(client, dirs.workspaces, () =>
   workName(Date.now()),
 )
-const backend = opencodeBackend({ client, workspaces, environments })
+const backend = opencodeBackend({
+  client,
+  workspaces,
+  environments,
+  version: SERVER_VERSION,
+  opencodeVersion: await client.version().catch(() => null),
+  gateway: proxy.state,
+})
 
 if (config.workspaceRepo) {
   const repo = config.workspaceRepo

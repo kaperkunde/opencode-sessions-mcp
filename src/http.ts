@@ -7,18 +7,19 @@ import {
 } from "node:http"
 import { Readable } from "node:stream"
 
-import { McpServer, createMcpHandler } from "@modelcontextprotocol/server"
+import type { SessionBackend } from "@kaperkunde/agent-sessions"
+import { createHttpHandler } from "@kaperkunde/agent-sessions/http"
+import { createSessionsMcpServer } from "@kaperkunde/agent-sessions/mcp"
+import { createMcpHandler } from "@modelcontextprotocol/server"
 
 import type { Config } from "./config.ts"
-import type { SessionBackend } from "./vendor/agent-sessions/core/backend.ts"
-import type { Logger } from "./vendor/agent-sessions/log.ts"
-import { mcpTools, registerTools } from "./vendor/agent-sessions/mcp/tools.ts"
+import type { Logger } from "./log.ts"
 
 /**
  * The MCP door on one HTTP server inside the container (PCP publishes its
  * port on the SSH server's 127.0.0.1 and reaches it through the SSH
- * connection). An A2A door, as claude-sessions-mcp has, comes with the
- * shared package (@kaperkunde/agent-sessions).
+ * connection). Both doors are @kaperkunde/agent-sessions's, over one
+ * backend and one set of prompts answered.
  *
  * - `GET /health` answers `{"status":"ok"}` once opencode answers, and 503
  *   before (or when it stopped answering).
@@ -30,6 +31,8 @@ import { mcpTools, registerTools } from "./vendor/agent-sessions/mcp/tools.ts"
  *   refused. Host and Origin must be well formed and loopback or in
  *   MCP_ALLOWED_HOSTS (DNS rebinding). The request the MCP handler gets is
  *   built on a fixed origin, never from the Host header.
+ * - `/api/sessions-v0/…` is the same operations as plain HTTP (the
+ *   package's OpenAPI door), behind the same token, Host and Origin checks.
  * - Everything else, `/` included, is 404 with no body worth reading.
  * - A request target that is not a path ("http://…", "*", "//…"), or
  *   anything else that throws while a request is read, is 400: nothing a
@@ -41,6 +44,8 @@ import { mcpTools, registerTools } from "./vendor/agent-sessions/mcp/tools.ts"
 export const SERVER_NAME = "opencode-sessions-mcp"
 export const SERVER_VERSION = "0.1.0"
 const MAX_BODY_BYTES = 1024 * 1024
+/** Where the plain-HTTP door is mounted. */
+export const API_BASE = "/api/sessions-v0"
 
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]", "::1"])
 
@@ -110,9 +115,23 @@ function toWebRequest(req: IncomingMessage, path: string): Request {
   return new Request(`http://localhost${path}`, {
     method,
     headers,
-    body: hasBody ? (Readable.toWeb(req) as ReadableStream) : undefined,
+    body: hasBody ? capped(req, MAX_BODY_BYTES) : undefined,
     duplex: "half",
   } as RequestInit)
+}
+
+/** A request body as a stream that fails past `max` bytes. */
+function capped(req: IncomingMessage, max: number): ReadableStream {
+  let seen = 0
+  return (Readable.toWeb(req) as ReadableStream<Uint8Array>).pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        seen += chunk.byteLength
+        if (seen > max) controller.error(new Error("request body too large"))
+        else controller.enqueue(chunk)
+      },
+    }),
+  )
 }
 
 async function sendWebResponse(res: ServerResponse, response: Response) {
@@ -148,22 +167,23 @@ export function createMcpHttpServer(
   logger: Logger,
 ): Server {
   const answered = new Set<string>()
-  const specs = mcpTools(deps.backend, answered)
+  const report = (event: { kind: string; tool?: string }) =>
+    logger.warn("mcp_tool_fault", { kind: event.kind, tool: event.tool })
   const handler = createMcpHandler(
-    () => {
-      const server = new McpServer({
+    () =>
+      createSessionsMcpServer(deps.backend, {
+        answered,
         name: SERVER_NAME,
-        version: SERVER_VERSION,
-      })
-      registerTools(server, specs, logger)
-      return server
-    },
+        report,
+      }),
     {
       legacy: "stateless",
       maxRequestBodySize: MAX_BODY_BYTES,
       onerror: () => logger.warn("mcp_request_error"),
     },
   )
+
+  let httpDoor: ((request: Request) => Promise<Response>) | undefined
 
   function handle(req: IncomingMessage, res: ServerResponse) {
     // Origin-form targets only ("/mcp?…"): never an absolute URL, an
@@ -191,7 +211,11 @@ export function createMcpHttpServer(
         })
       return
     }
-    if (url.pathname !== config.path) {
+    // The HTTP door only with a token: it has no "off".
+    const api =
+      config.authToken !== undefined &&
+      (url.pathname === API_BASE || url.pathname.startsWith(`${API_BASE}/`))
+    if (url.pathname !== config.path && !api) {
       plain(res, 404, "Not found")
       return
     }
@@ -228,8 +252,19 @@ export function createMcpHttpServer(
       res.end("Unauthorized")
       return
     }
-    handler
-      .fetch(toWebRequest(req, target))
+    ;(api
+      ? (httpDoor ??= createHttpHandler(deps.backend, {
+          // Checked above (with the same token); the door asks again.
+          token: config.authToken!,
+          answered,
+          basePath: API_BASE,
+          report: (event) =>
+            logger.warn("http_tool_fault", {
+              kind: (event as { kind?: string }).kind,
+            }),
+        }))(toWebRequest(req, target))
+      : handler.fetch(toWebRequest(req, target))
+    )
       .then((response) => sendWebResponse(res, response))
       .catch(() => {
         logger.error("mcp_handler_failed")

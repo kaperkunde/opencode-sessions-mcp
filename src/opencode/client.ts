@@ -423,6 +423,25 @@ export class OpencodeClient {
     return data?.mainSessionID ?? null
   }
 
+  /** opencode's own version (`GET /api/info`). */
+  async version(): Promise<string | null> {
+    const info = await this.request<{ version?: unknown }>("GET", "/api/info")
+    return typeof info.version === "string" ? info.version.slice(0, 40) : null
+  }
+
+  /** How full a session's context is (experimental). */
+  async contextWindow(
+    id: string,
+  ): Promise<{ measured: number; limit: number } | null> {
+    const { data } = await this.request<{
+      data: { window?: { measured: number; limit: number } }
+    }>(
+      "GET",
+      `/api/experimental/session/${encodeURIComponent(id)}/context/usage`,
+    )
+    return data.window ?? null
+  }
+
   // ---- models, usage, projects, shell -------------------------------------
 
   async models(): Promise<OcModel[]> {

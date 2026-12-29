@@ -82,7 +82,16 @@ const restrictedGlobals = [
 ]
 
 export default tseslint.config(
-  { ignores: ["dist/**", "node_modules/**", "coverage/**"] },
+  {
+    ignores: [
+      "dist/**",
+      "node_modules/**",
+      "coverage/**",
+      ".pcp/**",
+      // Runs inside a PCP checkout (scripts/check-pcp-definition.sh).
+      "scripts/pcp-check/**",
+    ],
+  },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {

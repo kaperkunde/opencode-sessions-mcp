@@ -4,7 +4,7 @@ import { chmod, chown, mkdir, writeFile, rename } from "node:fs/promises"
 import { join } from "node:path"
 import { createInterface } from "node:readline"
 
-import type { Logger } from "../vendor/agent-sessions/log.ts"
+import type { Logger } from "../log.ts"
 
 /**
  * Starts `opencode serve` on 127.0.0.1 and keeps it: the one process this

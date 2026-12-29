@@ -17,5 +17,6 @@
     "outDir": "dist",
     "rootDir": "."
   },
-  "include": ["src", "test", "scripts", "vitest.config.ts", "eslint.config.js"]
+  "include": ["src", "test", "scripts", "vitest.config.ts", "eslint.config.js"],
+  "exclude": ["scripts/pcp-check", ".pcp"]
 }

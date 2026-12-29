@@ -1,6 +1,10 @@
-import type { Tool } from "./vendor/agent-sessions/core/types.ts"
-import { BackendFailure, Refusal } from "./vendor/agent-sessions/core/errors.ts"
-import { GITHUB_REPO, BRANCH } from "./vendor/agent-sessions/core/start.ts"
+import {
+  BRANCH,
+  BackendFailure,
+  GITHUB_REPO,
+  Refusal,
+  type Tool,
+} from "@kaperkunde/agent-sessions"
 import type { OpencodeClient } from "./opencode/client.ts"
 
 /**

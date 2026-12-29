@@ -1,42 +1,49 @@
 import { randomBytes } from "node:crypto"
 
-import type { SessionBackend } from "./vendor/agent-sessions/core/backend.ts"
 import {
+  BackendFailure,
   MAX_ANSWER_CHARS,
   MAX_ITEM_CHARS,
   MAX_MESSAGE_CHARS,
-  clean,
-} from "./vendor/agent-sessions/core/rules.ts"
-import { redact } from "./vendor/agent-sessions/log.ts"
-import {
-  BackendFailure,
+  MODEL_ID,
+  NotFound,
   Refusal,
+  clean,
   markStarted,
-} from "./vendor/agent-sessions/core/errors.ts"
-import type {
-  Compaction,
-  Item,
-  ListedSession,
-  Message,
-  PendingPrompt,
-  PromptResponse,
-  SessionDetail,
-  SessionStatus,
-  SideAnswer,
-  State,
-  StatusQuery,
-  Waiting,
-} from "./vendor/agent-sessions/core/types.ts"
+  redact,
+  type Compaction,
+  type ContextUse,
+  type Item,
+  type ListedSession,
+  type Message,
+  type ModelList,
+  type Money,
+  type PendingPrompt,
+  type PromptResponse,
+  type ProviderIdentity,
+  type Session,
+  type SessionBackend,
+  type SessionDetail,
+  type SessionStatus,
+  type SessionUsage,
+  type SideAnswer,
+  type State,
+  type StatusQuery,
+  type TokenUsage,
+  type Waiting,
+} from "@kaperkunde/agent-sessions"
+
 import type { Environments } from "./environments.ts"
 import {
   OpencodeError,
   type OcForm,
   type OcMessage,
   type OcPermission,
+  type OcModelRef,
   type OcSession,
   type OpencodeClient,
 } from "./opencode/client.ts"
-import { MODEL_ID } from "./config.ts"
+import { budgetOf, type GatewayState } from "./opencode/proxy.ts"
 import { PROVIDER_ID } from "./opencode/settings.ts"
 import type { Workspaces } from "./workspaces.ts"
 
@@ -65,6 +72,11 @@ export const SESSION_ID = /^ses_[A-Za-z0-9]{8,80}$/
 
 export type BackendOptions = {
   client: OpencodeClient
+  /** This server's version and opencode's, for provider_info. */
+  version: string
+  opencodeVersion: string | null
+  /** What the egress proxy last heard from the gateway (a budget's headers). */
+  gateway?: GatewayState
   workspaces: Workspaces
   environments: Environments
   now?: () => number
@@ -224,6 +236,42 @@ function splitChoices(answer: string): string[] {
   return out.length ? out : [answer]
 }
 
+/** Money opencode counted, or null: it counts 0 when it has no prices. */
+function usd(cost: number | undefined): Money | null {
+  return cost !== undefined && cost > 0
+    ? { amount: cost, currency: "USD" }
+    : null
+}
+
+function usageOf(session: OcSession): SessionUsage {
+  return {
+    input_tokens: session.tokens?.input ?? null,
+    output_tokens: session.tokens?.output ?? null,
+    cost: usd(session.cost),
+  }
+}
+
+/** A model as callers name it: the gateway's id, without opencode's provider. */
+function modelName(ref: OcModelRef | undefined): string | null {
+  if (!ref) return null
+  return ref.providerID === PROVIDER_ID ? ref.id : `${ref.providerID}/${ref.id}`
+}
+
+/** The tools opencode gives a session (its permission actions), for provider_info. */
+export const HARNESS_TOOLS = [
+  "shell",
+  "read",
+  "edit",
+  "glob",
+  "grep",
+  "question",
+  "webfetch",
+  "websearch",
+  "subagent",
+  "skill",
+  "todo",
+]
+
 export function opencodeBackend(options: BackendOptions): SessionBackend {
   const { client, workspaces, environments } = options
   const now = options.now ?? Date.now
@@ -239,7 +287,7 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
     } catch (error) {
       if (error instanceof OpencodeError) {
         if (error.status === 404)
-          throw new Refusal("No such session (or it is gone).")
+          throw new NotFound("No such session (or it is gone).")
         if (error.status === 400 || error.status === 409)
           throw new Refusal(
             `opencode refused it: ${error.message.slice(0, 300)}`,
@@ -323,7 +371,19 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
     return undefined
   }
 
-  function listed(s: OcSession): ListedSession {
+  /** How full its context is (an experimental route: null when it fails). */
+  async function contextOf(id: string): Promise<ContextUse | null> {
+    try {
+      const window = await client.contextWindow(id)
+      return window
+        ? { used_tokens: window.measured, limit_tokens: window.limit || null }
+        : null
+    } catch {
+      return null
+    }
+  }
+
+  function sessionOf(s: OcSession): Session {
     const meta = ours(s)
     return {
       id: s.id,
@@ -332,8 +392,11 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
       updated_at: iso(s.time.updated),
       repo: meta.repo ?? null,
       repos: meta.repo ? [meta.repo] : [],
-      launch_id: null,
     }
+  }
+
+  function listed(s: OcSession): ListedSession {
+    return { ...sessionOf(s), launch_id: null }
   }
 
   async function stateOf(
@@ -401,7 +464,23 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
     }
   }
 
+  const provider: ProviderIdentity = {
+    kind: "self_hosted",
+    name: "Self-hosted (opencode)",
+    version: options.version,
+    harness: {
+      name: "opencode",
+      version: options.opencodeVersion,
+      tools: HARNESS_TOOLS,
+      mcp_servers: [],
+    },
+  }
+
   const backend: SessionBackend = {
+    provider,
+    limits: { extra_repos: 0 },
+    notes: NOTES,
+
     sessionId(value) {
       const id = value.trim()
       if (!SESSION_ID.test(id))
@@ -427,7 +506,7 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
         ])
         const meta = ours(session)
         const detail: SessionDetail = {
-          ...listed(session),
+          ...sessionOf(session),
           worker_status: session.time.archived
             ? "archived"
             : wait.prompt
@@ -440,12 +519,13 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
           environment_kind: meta.environment_id ? "opencode_workspace" : null,
           created_at: iso(session.time.created),
           branch: meta.work_branch ?? null,
-          model: session.model
-            ? `${session.model.providerID}/${session.model.id}`
-            : null,
+          model: modelName(session.model),
           summary: null,
           summary_as_of: null,
           url: null,
+          native_id: null,
+          limited: null,
+          usage: usageOf(session),
         }
         return { session: detail, waiting: wait }
       })
@@ -453,10 +533,11 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
 
     async status(id, query: StatusQuery): Promise<SessionStatus> {
       return call(async () => {
-        const [session, wait, page] = await Promise.all([
+        const [session, wait, page, context] = await Promise.all([
           client.getSession(id),
           waiting(id),
           client.messages(id, { limit: query.events, cursor: query.cursor }),
+          contextOf(id),
         ])
         const read = itemsOf(page.data)
         const recent = read.items
@@ -484,7 +565,7 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
           }
         }
         return {
-          session: listed(session),
+          session: sessionOf(session),
           state,
           recent,
           nextCursor: page.cursor.next ?? null,
@@ -496,12 +577,17 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
           lastEventAt: page.data[0] ? iso(page.data[0].time.created) : null,
           ...(compaction ? { compaction } : {}),
           waiting: { ...wait, note: wait.note ?? note },
+          context,
+          usage: usageOf(session),
         }
       })
     },
 
-    async send(id, message, priority) {
+    async send(id, message, options = {}) {
+      const { priority, model } = options
       await call(async () => {
+        if (model !== undefined)
+          await client.switchModel(id, { id: model, providerID: PROVIDER_ID })
         if (priority === "later") {
           await client.prompt(id, message, "queue")
           return
@@ -535,6 +621,9 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
         session = await client.createSession({
           title: spec.title,
           location: { directory: prepared.directory },
+          ...(spec.model
+            ? { model: { id: spec.model, providerID: PROVIDER_ID } }
+            : {}),
           metadata: {
             ocs: {
               repo: main.repo,
@@ -581,72 +670,80 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
       }
     },
 
-    async pendingPrompt(id) {
-      return call(async () => (await waiting(id)).prompt)
-    },
+    prompts: {
+      async pending(id) {
+        return call(async () => (await waiting(id)).prompt)
+      },
 
-    async promptInput(id, prompt: PendingPrompt) {
-      return call(async () => {
-        if (prompt.kind === "permission") {
-          const permission = prompt.handle as OcPermission
-          return toolInput(id, permission.source)
-        }
-        const form = prompt.handle as OcForm
-        return questionInput(await toolInput(id, form.metadata?.tool))
-      })
-    },
-
-    async respond(id, prompt, response: PromptResponse) {
-      await call(async () => {
-        if (prompt.kind === "permission") {
-          if (response.kind === "deny")
-            await client.replyPermission(
-              id,
-              prompt.requestId,
-              "reject",
-              response.message,
-            )
-          else await client.replyPermission(id, prompt.requestId, "once")
-          return
-        }
-        const form = prompt.handle as OcForm
-        if (response.kind === "deny") {
-          await client.cancelForm(id, form.id, response.message)
-          return
-        }
-        if (response.kind !== "answer")
-          throw new Refusal("A question is answered with answer_question.")
-        const questions = (questionInput(response.input)?.questions ?? []) as {
-          question: string
-        }[]
-        const answer: Record<string, string | string[]> = {}
-        form.fields.forEach((field, index) => {
-          const text = questions[index]
-            ? response.answers[questions[index].question]
-            : undefined
-          if (text === undefined) return
-          answer[field.key] =
-            field.type === "multiselect" ? splitChoices(text) : text
+      async input(id, prompt: PendingPrompt) {
+        return call(async () => {
+          if (prompt.kind === "permission") {
+            const permission = prompt.handle as OcPermission
+            return toolInput(id, permission.source)
+          }
+          const form = prompt.handle as OcForm
+          return questionInput(await toolInput(id, form.metadata?.tool))
         })
-        await client.replyForm(id, form.id, answer)
-      })
+      },
+
+      async respond(id, prompt, response: PromptResponse) {
+        await call(async () => {
+          if (prompt.kind === "permission") {
+            if (response.kind === "deny")
+              await client.replyPermission(
+                id,
+                prompt.requestId,
+                "reject",
+                response.message,
+              )
+            else await client.replyPermission(id, prompt.requestId, "once")
+            return
+          }
+          const form = prompt.handle as OcForm
+          if (response.kind === "deny") {
+            await client.cancelForm(id, form.id, response.message)
+            return
+          }
+          if (response.kind !== "answer")
+            throw new Refusal("A question is answered with answer_question.")
+          const questions = (questionInput(response.input)?.questions ??
+            []) as {
+            question: string
+          }[]
+          const answer: Record<string, string | string[]> = {}
+          form.fields.forEach((field, index) => {
+            const text = questions[index]
+              ? response.answers[questions[index].question]
+              : undefined
+            if (text === undefined) return
+            answer[field.key] =
+              field.type === "multiselect" ? splitChoices(text) : text
+          })
+          await client.replyForm(id, form.id, answer)
+        })
+      },
     },
 
-    async archive(id) {
-      return call(async () => {
-        const session = await client.getSession(id)
-        if (session.time.archived) return false
-        await client.updateSession(id, { archived: true })
-        return true
-      })
+    priority: true,
+
+    archive: {
+      async archive(id) {
+        return call(async () => {
+          const session = await client.getSession(id)
+          if (session.time.archived) return false
+          await client.updateSession(id, { archived: true })
+          return true
+        })
+      },
+      async unarchive(id) {
+        await call(() => client.updateSession(id, { archived: false }))
+      },
     },
 
-    async unarchive(id) {
-      await call(() => client.updateSession(id, { archived: false }))
-    },
-
-    async rename(id, title) {
-      await call(() => client.updateSession(id, { title }))
+    titles: {
+      async set(id, title) {
+        await call(() => client.updateSession(id, { title }))
+      },
     },
 
     sideQuestions: {
@@ -667,6 +764,7 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
     },
 
     compaction: {
+      instructions: false,
       async compact(id, instructions) {
         if (instructions)
           throw new Refusal(
@@ -724,8 +822,103 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
       list: (limit) => environments.list(limit),
       create: (spec) => environments.create(spec),
     },
+
+    usage: {
+      async tokens(query): Promise<TokenUsage> {
+        return call(async () => {
+          const budget = options.gateway ? budgetOf(options.gateway) : null
+          if (query.sessionId) {
+            const id = backend.sessionId(query.sessionId)
+            const session = await client.getSession(id)
+            return {
+              scope: "session",
+              period_start: iso(session.time.created),
+              input_tokens: session.tokens?.input ?? null,
+              output_tokens: session.tokens?.output ?? null,
+              cached_tokens: session.tokens?.cache.read ?? null,
+              cost: usd(session.cost),
+              budget,
+              by_model: session.model
+                ? [
+                    {
+                      model: modelName(session.model)!,
+                      input_tokens: session.tokens?.input ?? null,
+                      output_tokens: session.tokens?.output ?? null,
+                      cost: usd(session.cost),
+                    },
+                  ]
+                : [],
+            }
+          }
+          const since = query.since ? Date.parse(query.since) : undefined
+          if (since !== undefined && Number.isNaN(since))
+            throw new Refusal("since is an ISO 8601 time.")
+          const stats = await client.stats(since)
+          return {
+            scope: "provider",
+            period_start: iso(stats.range.from),
+            input_tokens: stats.tokens.input,
+            output_tokens: stats.tokens.output,
+            cached_tokens: stats.tokens.cache.read,
+            cost: usd(stats.cost),
+            budget,
+            by_model: stats.models.map((m) => ({
+              model: modelName(m.model)!,
+              input_tokens: m.tokens.input,
+              output_tokens: m.tokens.output,
+              cost: usd(m.cost),
+            })),
+          }
+        })
+      },
+    },
+
+    models: {
+      async list(): Promise<ModelList> {
+        return call(async () => {
+          const [models, fallback] = await Promise.all([
+            client.models(),
+            client.defaultModel(),
+          ])
+          const ours = models.filter(
+            (m) => m.providerID === PROVIDER_ID && m.enabled,
+          )
+          return {
+            models: ours.map((m) => ({
+              id: m.id,
+              label: m.name || m.id,
+              context_tokens: m.limit?.context || null,
+              tools: m.capabilities?.tools ?? null,
+              vision: m.capabilities?.input
+                ? m.capabilities.input.includes("image")
+                : null,
+              default:
+                fallback?.providerID === PROVIDER_ID && fallback.id === m.id,
+            })),
+            note: ours.length
+              ? null
+              : "The gateway lists no models yet: check GATEWAY_BASE_URL and DEFAULT_MODEL on the service's page.",
+          }
+        })
+      },
+    },
   }
   return backend
+}
+
+/** Where opencode differs, said in the tools' own descriptions. */
+export const NOTES: SessionBackend["notes"] = {
+  start_session:
+    "Self-hosted: the repository is cloned into the service's workspace volume and the session works in a git worktree of its own, on a branch ocs/<name>; an environment's setup script runs there first. It has no connectors.",
+  send_message:
+    "priority next steers: the message reaches the agent before its next model call; later queues it after the current work.",
+  compact_session: "opencode's compaction takes no instructions.",
+  ask_session:
+    "The side thread forks the session's context; it may read files but never writes to the main conversation.",
+  answer_permission:
+    "An allow runs the tool once; standing rules are the service's PERMISSION_MODE.",
+  token_usage:
+    "Tokens are counted by opencode; cost only when the gateway's prices are known (most gateways list none), budget from the gateway's rate-limit headers.",
 }
 
 /** A worktree name of our own: the time and a few random letters. */

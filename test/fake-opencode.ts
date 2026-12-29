@@ -7,9 +7,38 @@ import {
 import type {
   OcForm,
   OcMessage,
+  OcModel,
+  OcModelRef,
   OcPermission,
   OcSession,
+  OcTokens,
 } from "../src/opencode/client.ts"
+
+/** The models the fake's gateway serves (and one of another provider). */
+export const MODELS: OcModel[] = [
+  {
+    id: "fake/coder",
+    providerID: "gateway",
+    name: "fake/coder",
+    enabled: true,
+    capabilities: { tools: true, input: ["text"] },
+    limit: { context: 128000, output: 8000 },
+  },
+  {
+    id: "fake/vision",
+    providerID: "gateway",
+    name: "Fake vision",
+    enabled: true,
+    capabilities: { tools: true, input: ["text", "image"] },
+    limit: { context: 0, output: 0 },
+  },
+  {
+    id: "other",
+    providerID: "elsewhere",
+    name: "Not ours",
+    enabled: true,
+  },
+]
 
 /**
  * A fake of opencode 2.7.0's v2 HTTP API: the routes the backend uses, in
@@ -156,6 +185,7 @@ export async function startFakeOpencode(
           ...(b.metadata
             ? { metadata: b.metadata as Record<string, unknown> }
             : {}),
+          ...(b.model ? { model: b.model as OcSession["model"] } : {}),
         })
         return send(res, 200, { data: s.info })
       }
@@ -263,6 +293,51 @@ export async function startFakeOpencode(
       parts[1] === "experimental" &&
       parts[2] === "session"
     ) {
+      if (parts[3] === "stats" && method === "GET") {
+        const from = Number(url.searchParams.get("from") ?? 0)
+        const total = {
+          input: 0,
+          output: 0,
+          reasoning: 0,
+          cache: { read: 0, write: 0 },
+        }
+        const byModel = new Map<
+          string,
+          { model: OcModelRef; tokens: OcTokens; cost: number }
+        >()
+        let cost = 0
+        for (const x of sessions.values()) {
+          if (x.info.time.created < from || !x.info.tokens) continue
+          const t = x.info.tokens
+          total.input += t.input
+          total.output += t.output
+          total.cache.read += t.cache.read
+          cost += x.info.cost ?? 0
+          const key = `${x.info.model?.providerID}/${x.info.model?.id}`
+          const row = byModel.get(key) ?? {
+            model: x.info.model!,
+            tokens: {
+              input: 0,
+              output: 0,
+              reasoning: 0,
+              cache: { read: 0, write: 0 },
+            },
+            cost: 0,
+          }
+          row.tokens.input += t.input
+          row.tokens.output += t.output
+          row.cost += x.info.cost ?? 0
+          byModel.set(key, row)
+        }
+        return send(res, 200, {
+          data: {
+            range: { from: from || Date.UTC(2026, 0, 1), to: clock },
+            tokens: total,
+            cost,
+            models: [...byModel.values()],
+          },
+        })
+      }
       const s = at(parts[3])
       if (!s) return notFound()
       if (parts[4] === "side" && method === "POST") {
@@ -281,6 +356,18 @@ export async function startFakeOpencode(
         return send(res, 200, {
           data: s.side ? { mainSessionID: s.side } : null,
         })
+      if (parts[4] === "context" && parts[5] === "usage")
+        return send(res, 200, {
+          data: {
+            sessionID: s.info.id,
+            window: {
+              measured: s.messages.length * 100,
+              limit: 128000,
+              lastOutput: 0,
+              lastReasoning: 0,
+            },
+          },
+        })
     }
 
     if (url.pathname === "/api/model/default")
@@ -292,7 +379,14 @@ export async function startFakeOpencode(
           enabled: true,
         },
       })
-    if (url.pathname === "/api/model") return send(res, 200, { data: [] })
+    if (url.pathname === "/api/model") return send(res, 200, { data: MODELS })
+    if (url.pathname === "/api/info")
+      return send(res, 200, {
+        version: "2.7.0",
+        pid: 1,
+        urls: [],
+        paths: { tmp: "/tmp" },
+      })
     if (url.pathname === "/api/command")
       return send(res, 200, { data: [{ name: "init" }, { name: "review" }] })
     if (url.pathname === "/api/location") {

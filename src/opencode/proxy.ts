@@ -7,7 +7,7 @@ import {
 type AddressInfo = { port: number }
 import { Readable } from "node:stream"
 
-import type { Logger } from "../vendor/agent-sessions/log.ts"
+import type { Logger } from "../log.ts"
 
 /**
  * The gateway key never enters opencode. opencode's provider points at
@@ -44,6 +44,8 @@ export type GatewayState = {
   lastStatus: number | null
   lastAt: number | null
   rateLimit: Record<string, string>
+  /** When the rate-limit headers above were heard. */
+  rateLimitAt: number | null
 }
 
 export type EgressProxy = {
@@ -59,7 +61,12 @@ export async function startEgressProxy(options: {
   logger: Logger
 }): Promise<EgressProxy> {
   const upstream = options.upstream.replace(/\/+$/, "")
-  const state: GatewayState = { lastStatus: null, lastAt: null, rateLimit: {} }
+  const state: GatewayState = {
+    lastStatus: null,
+    lastAt: null,
+    rateLimit: {},
+    rateLimitAt: null,
+  }
 
   async function forward(req: IncomingMessage, res: ServerResponse) {
     const target = req.url ?? ""
@@ -116,7 +123,10 @@ export async function startEgressProxy(options: {
         out[name] = value
         if (name.startsWith("x-ratelimit-")) limits[name] = value
       })
-      if (Object.keys(limits).length) state.rateLimit = limits
+      if (Object.keys(limits).length) {
+        state.rateLimit = limits
+        state.rateLimitAt = state.lastAt
+      }
       if (response.status >= 400)
         options.logger.warn("gateway_status", { status: response.status })
       res.writeHead(response.status, out)
@@ -165,4 +175,44 @@ export async function startEgressProxy(options: {
         server.close(() => resolve())
       }),
   }
+}
+
+/** "42s", "42" or "1.5s": seconds, as the rate-limit headers write them. */
+function seconds(value: string | undefined): number | null {
+  const m = value ? /^(\d+(?:\.\d+)?)s?$/.exec(value.trim()) : null
+  return m ? Number(m[1]) : null
+}
+
+/**
+ * A budget the gateway reported in its last answer's rate-limit headers
+ * (ORQ's `X-RateLimit-{Limit,Remaining,Reset}-{Cost,Tokens}`, set when a
+ * budget applies to the key): cost first, else tokens; null when none.
+ */
+export function budgetOf(state: GatewayState): {
+  limit: number
+  used_percent: number
+  resets_at: string | null
+  unit: "tokens" | "currency"
+} | null {
+  for (const [suffix, unit] of [
+    ["cost", "currency"],
+    ["tokens", "tokens"],
+  ] as const) {
+    const limit = Number(state.rateLimit[`x-ratelimit-limit-${suffix}`])
+    const remaining = Number(state.rateLimit[`x-ratelimit-remaining-${suffix}`])
+    if (!Number.isFinite(limit) || limit <= 0 || !Number.isFinite(remaining))
+      continue
+    const reset = seconds(state.rateLimit[`x-ratelimit-reset-${suffix}`])
+    const used = Math.min(100, Math.max(0, ((limit - remaining) / limit) * 100))
+    return {
+      limit,
+      used_percent: Math.round(used * 10) / 10,
+      resets_at:
+        reset !== null && state.rateLimitAt !== null
+          ? new Date(state.rateLimitAt + reset * 1000).toISOString()
+          : null,
+      unit,
+    }
+  }
+  return null
 }

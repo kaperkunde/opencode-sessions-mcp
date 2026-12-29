@@ -17,9 +17,10 @@ import {
 } from "../../src/opencode/process.ts"
 import { startEgressProxy, type EgressProxy } from "../../src/opencode/proxy.ts"
 import { opencodeSettings } from "../../src/opencode/settings.ts"
-import type { SessionBackend } from "../../src/vendor/agent-sessions/core/backend.ts"
-import { createLogger } from "../../src/vendor/agent-sessions/log.ts"
-import { mcpTools, runTool } from "../../src/vendor/agent-sessions/mcp/tools.ts"
+import type { SessionBackend } from "@kaperkunde/agent-sessions"
+import { callSessionTool, sessionTools } from "@kaperkunde/agent-sessions/mcp"
+
+import { createLogger } from "../../src/log.ts"
 import { Workspaces } from "../../src/workspaces.ts"
 import { startFakeGateway, type FakeGateway } from "../fake-openai.ts"
 
@@ -39,7 +40,7 @@ if (!HAVE)
   )
 
 const KEY = "fake-gateway-key-for-tests"
-const logger = createLogger(() => {})
+const logger = createLogger(process.env.OCS_LIVE_LOG ? undefined : () => {})
 
 let gateway: FakeGateway
 let proxy: EgressProxy
@@ -49,14 +50,14 @@ let backend: SessionBackend
 let repo: string
 
 async function call(tool: string, args: Record<string, unknown> = {}) {
-  const spec = mcpTools(backend).find((s) => s.name === tool)!
-  const result = await runTool(
-    spec,
-    spec.input.parse(args) as Record<string, unknown>,
-    logger,
-  )
+  const faults: unknown[] = []
+  const result = await callSessionTool(sessionTools(backend), tool, args, {
+    report: (event) => faults.push(event),
+  })
   if (result.isError)
-    throw new Error(`${tool}: ${JSON.stringify(result.content)}`)
+    throw new Error(
+      `${tool}: ${JSON.stringify(result.content)} ${JSON.stringify(faults)}`,
+    )
   return result.structuredContent as Record<string, any> // eslint-disable-line @typescript-eslint/no-explicit-any
 }
 
@@ -144,6 +145,9 @@ describe.skipIf(!HAVE)("against opencode itself", () => {
       ),
       environments: new Environments(dirs.state),
       pollMs: 200,
+      version: "0.1.0",
+      opencodeVersion: await client.version(),
+      gateway: proxy.state,
     })
   }, 90_000)
 
@@ -328,6 +332,37 @@ describe.skipIf(!HAVE)("against opencode itself", () => {
     await call("archive_session", { session_id: id })
     const listed = await call("list_sessions", { limit: 50 })
     expect(listed.sessions.map((s: { id: string }) => s.id)).not.toContain(id)
+  })
+
+  it("lists the gateway's models, sends on a model by name, and counts tokens", async () => {
+    const models = await call("list_models")
+    const ids = models.models.map((m: { id: string }) => m.id)
+    expect(ids).toEqual(expect.arrayContaining(["fake/coder", "fake/small"]))
+    expect(
+      models.models.find((m: { id: string }) => m.id === "fake/coder").default,
+    ).toBe(true)
+    const id = await newSession("live models")
+    await call("send_message", {
+      session_id: id,
+      message: "count me",
+      model: "fake/small",
+    })
+    await settled(id)
+    expect(gateway.completions().at(-1)!.body.model).toBe("fake/small")
+    const session = await call("token_usage", { session_id: id })
+    expect(session.scope).toBe("session")
+    expect(session.input_tokens).toBeGreaterThan(0)
+    expect(session.output_tokens).toBeGreaterThan(0)
+    const all = await call("token_usage")
+    expect(all.scope).toBe("provider")
+    expect(all.input_tokens).toBeGreaterThanOrEqual(session.input_tokens)
+    const info = await call("provider_info")
+    expect(info.provider).toBe("self_hosted")
+    expect(info.harness.version).toMatch(/^2\./)
+    const status = await call("session_status", { session_id: id })
+    expect(status.context === null || status.context.used_tokens >= 0).toBe(
+      true,
+    )
   })
 
   it.skipIf(process.env.OCS_LIVE_CLONE === "0")(

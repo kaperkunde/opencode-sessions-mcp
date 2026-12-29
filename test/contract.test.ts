@@ -10,16 +10,18 @@ import { OpencodeClient } from "../src/opencode/client.ts"
 import { Workspaces } from "../src/workspaces.ts"
 import {
   describeBackend,
+  describeProfile,
   type Harness,
   type Sent,
-} from "./contract/contract.ts"
+} from "@kaperkunde/agent-sessions/conformance"
 import { startFakeOpencode, type FakeOpencode } from "./fake-opencode.ts"
 
 /**
- * The shared backend contract (test/contract/contract.ts, the suite every
- * Agent Sessions provider passes), against the fake opencode: staging is
- * what a session would write into opencode's own messages, permissions
- * and forms.
+ * The shared backend contract (@kaperkunde/agent-sessions/conformance, the
+ * suite every Agent Sessions provider passes), against the fake opencode:
+ * staging is what a session would write into opencode's own messages,
+ * permissions and forms. Then the provider profile: the capabilities this
+ * backend serves are those its PROVIDERS entry (self_hosted) says.
  */
 
 let fake: FakeOpencode
@@ -45,6 +47,8 @@ function harness(): Harness {
   const client = new OpencodeClient(fake.url, fake.password)
   const backend = opencodeBackend({
     client,
+    version: "0.1.0",
+    opencodeVersion: "2.7.0",
     workspaces: new Workspaces(client, "/data/workspaces", () => "ocs-test"),
     environments: new Environments(mkdtempSync(join(tmpdir(), "ocs-env-"))),
     sleep: async () => {},
@@ -179,3 +183,4 @@ function harness(): Harness {
 }
 
 describeBackend("opencode (fake server)", harness)
+describeProfile("self_hosted", () => harness().backend)

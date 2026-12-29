@@ -1,3 +1,5 @@
+import { MODEL_ID } from "@kaperkunde/agent-sessions"
+
 import type { PermissionMode } from "./opencode/settings.ts"
 
 /**
@@ -48,8 +50,6 @@ function trimmed(env: Env, name: string): string | undefined {
   return value ? value : undefined
 }
 
-/** A gateway model id: provider/model and the like, nothing a config could misread. */
-export const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/
 const REPO =
   /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/
 
