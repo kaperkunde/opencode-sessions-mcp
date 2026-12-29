@@ -293,6 +293,15 @@ export class OpencodeClient {
     return answer.interrupted
   }
 
+  /** Ctrl+B: what the turn waits on goes on in the background; 204. */
+  async background(id: string): Promise<void> {
+    await this.request(
+      "POST",
+      `/api/session/${encodeURIComponent(id)}/background`,
+      { body: {} },
+    )
+  }
+
   compact(id: string): Promise<{ data: { id: string } }> {
     return this.request(
       "POST",

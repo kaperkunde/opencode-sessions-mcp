@@ -84,7 +84,7 @@ describe("the HTTP server", () => {
     ).toBe(401)
     const { result } = await rpc("tools/list")
     const names = result.tools.map((t: { name: string }) => t.name)
-    expect(names).toHaveLength(20)
+    expect(names).toHaveLength(21)
     expect(names).toEqual(
       expect.arrayContaining(["provider_info", "list_models", "token_usage"]),
     )

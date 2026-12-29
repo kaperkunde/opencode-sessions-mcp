@@ -346,3 +346,19 @@ describe("more gateways", () => {
     )
   })
 })
+
+describe("background_work", () => {
+  it("asks opencode to move what the turn waits on, and stops nothing", async () => {
+    const s = fake.addSession()
+    s.active = true
+    expect(await call("background_work", { session_id: s.info.id })).toEqual({
+      sent: true,
+      acknowledged: true,
+      moved: null,
+    })
+    expect(fake.sent).toEqual([
+      { sessionId: s.info.id, route: "background", body: {} },
+    ])
+    expect(s.active).toBe(true)
+  })
+})

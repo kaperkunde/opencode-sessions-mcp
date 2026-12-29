@@ -223,6 +223,10 @@ export async function startFakeOpencode(
         })
         return send(res, 200, { interrupted: was })
       }
+      if (rest[0] === "background" && method === "POST") {
+        sent.push({ sessionId: s.info.id, route: "background", body: {} })
+        return send(res, 204)
+      }
       if (rest[0] === "compact" && method === "POST") {
         const m = message(s, {
           type: "compaction",
