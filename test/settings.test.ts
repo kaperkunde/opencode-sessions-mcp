@@ -11,6 +11,8 @@ const base = {
   MCP_AUTH_TOKEN: "x".repeat(32),
 }
 
+const pcpAt = (url: string) => ({ PCP_MCP_URL: url, PCP_MCP_TOKEN: "t" })
+
 describe("config", () => {
   it("reads the gateway, the model and the defaults", () => {
     const config = loadConfig(base)
@@ -71,9 +73,27 @@ describe("config", () => {
     [{ MODEL_LIMITS: "a/b=big" }, /MODEL_LIMITS/],
     [{ MODEL_LIMITS: "a/b=32768/32768" }, /MODEL_LIMITS/],
     [{ MODEL_LIMITS: "a/b=512" }, /MODEL_LIMITS/],
+    [{ PCP_MCP_URL: "https://pcp.example/mcp" }, /PCP_MCP_TOKEN is not/],
+    [{ PCP_MCP_TOKEN: "t" }, /PCP_MCP_URL is not/],
+    [pcpAt("http://pcp.example/mcp"), /PCP_MCP_URL is an https/],
+    [pcpAt("not an address"), /PCP_MCP_URL/],
+    [pcpAt("https://user:pw@pcp.example/mcp"), /PCP_MCP_URL/],
+    [pcpAt("https://pcp.example/mcp?key=1"), /PCP_MCP_URL/],
+    [pcpAt("https://pcp.example/mcp#x"), /PCP_MCP_URL/],
+    [
+      { PCP_MCP_URL: "https://pcp.example/mcp", PCP_MCP_TOKEN: "a b" },
+      /PCP_MCP_TOKEN/,
+    ],
   ])("refuses %o, naming the variable", (change, message) => {
     expect(() => loadConfig({ ...base, ...change })).toThrow(ConfigError)
     expect(() => loadConfig({ ...base, ...change })).toThrow(message)
+  })
+
+  it("reads PCP's address and token, or neither", () => {
+    expect(loadConfig(base).pcp).toBeUndefined()
+    expect(
+      loadConfig({ ...base, ...pcpAt("https://pcp.example/mcp") }).pcp,
+    ).toEqual({ url: "https://pcp.example/mcp", token: "t" })
   })
 
   it("never names a value in its errors", () => {
@@ -257,5 +277,48 @@ describe("opencode's settings", () => {
     expect(actions("edits")).toContain("shell")
     expect(actions("edits")).not.toContain("edit")
     expect(actions("ask")).toContain("edit")
+  })
+})
+
+describe("opencode's settings for PCP", () => {
+  const input = {
+    providers: [],
+    defaultModel: { providerID: "gateway", id: "m" },
+    models: [],
+    permissionMode: "edits" as const,
+  }
+
+  it("has no MCP server without PCP", () => {
+    expect(opencodeSettings(input)).not.toHaveProperty("mcp")
+  })
+
+  it("names the proxy as the pcp server, without OAuth or a header", () => {
+    const url = "http://127.0.0.1:4000/pcp/mcp"
+    expect(opencodeSettings({ ...input, pcpUrl: url }).mcp).toEqual({
+      servers: {
+        pcp: { type: "remote", url, oauth: false, codemode: false },
+      },
+    })
+  })
+
+  it("asks about no PCP tool in edits and auto: PCP is the gate", () => {
+    for (const mode of ["edits", "auto"] as const)
+      expect(
+        permissionRules(mode).filter((r) => r.action.startsWith("pcp_")),
+      ).toEqual([])
+  })
+
+  it("asks about all but the reading PCP tools in ask mode", () => {
+    // The last rule that matches wins, so the allows come after `pcp_*`.
+    expect(
+      permissionRules("ask")
+        .filter((r) => r.action.startsWith("pcp_"))
+        .map((r) => [r.action, r.effect]),
+    ).toEqual([
+      ["pcp_*", "ask"],
+      ["pcp_search", "allow"],
+      ["pcp_execute_read", "allow"],
+      ["pcp_run_read", "allow"],
+    ])
   })
 })

@@ -1,7 +1,7 @@
 pcp_format: 6
 version: 1
 name: Self-hosted agent sessions (opencode)
-description: "Coding agent sessions you host yourself, on opencode, with the models of any OpenAI-compatible gateway (ORQ, Featherless, LiteLLM, OpenRouter, or your own Ollama or vLLM), one or a second beside it: list them, see what one is doing, ask it a side question as /btw does (nothing added to its conversation), send it a message or steer it mid-turn, interrupt it, move its running work to the background, compact it, answer its permission prompts (an allow names the exact input you approve) and the questions it asks you, archive or rename it, start a new one on a GitHub repository (a clone and a worktree of its own, with an environment's setup script), list the models with their prices and pick one per session or message, see the tokens used, what they cost and a gateway budget. As an MCP server with 21 tools: 9 read, 11 write, 1 destructive. The gateway keys stay in the service: the agent's shell runs as another user and never sees them."
+description: "Coding agent sessions you host yourself, on opencode, with the models of any OpenAI-compatible gateway (ORQ, Featherless, LiteLLM, OpenRouter, or your own Ollama or vLLM), one or a second beside it: list them, see what one does, ask it a side question (as /btw), send it a message or steer it mid-turn, interrupt it, move its running work to the background, compact it, answer its permission prompts and questions, archive or rename it, start one on a GitHub repository (its own worktree and setup script), list the models with their prices and pick one per session or message, see the tokens used, what they cost and a gateway budget. As an MCP server with 21 tools: 9 read, 11 write, 1 destructive. Given its address and a token, sessions use PCP's tools. The gateway keys and that token stay in the service, never seen by the agent's shell."
 # The image main published at 3bf1eb5 (signed with cosign, attested); change it with each release.
 image: ghcr.io/kaperkunde/opencode-sessions-mcp@sha256:ec10f4fcee17a0e03c72301a7f3b784db4bd0022b96047856cd005d962a8da88
 source: ghcr.io/kaperkunde/opencode-sessions-mcp:latest
@@ -51,9 +51,14 @@ env:
     description: "on tries each model with one small tool call when the service starts, and lists only those that call the tool (DEFAULT_MODEL always). off (the default) tries none."
     plain: true
   - name: PERMISSION_MODE
-    description: "What a session asks you before: edits (the default: shell commands, web fetches and files outside its worktree), ask (file edits too), or auto (nothing)."
+    description: "What a session asks you before: edits (the default: shell commands, web fetches and files outside its worktree; not PCP's tools, which PCP gates), ask (file edits and PCP's tools other than search, execute_read and run_read too), or auto (nothing)."
     plain: true
     value: edits
+  - name: PCP_MCP_URL
+    description: "Optional: PCP's MCP address (https, streamable HTTP), so that sessions can use PCP's tools. Set it with PCP_MCP_TOKEN, or neither."
+    plain: true
+  - name: PCP_MCP_TOKEN
+    description: "The token sessions use PCP with, sent by the service's own proxy only (opencode and the agent never see it). PCP decides what that token may run: in edits and auto modes it is the only gate on PCP's tools. Choose one of your secrets, or type a new one on PCP's page."
   - name: WORKSPACE_REPO
     description: "A GitHub repository (owner/name) cloned when the service starts, so its first session starts quickly. Optional."
     plain: true

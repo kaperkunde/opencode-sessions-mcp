@@ -20,7 +20,7 @@ import { Workspaces } from "./workspaces.ts"
 
 /**
  * Starts the service: the egress proxy (which alone holds the gateways'
- * keys), the catalogue of models, opencode beside it as the agent's user, then the MCP door as this
+ * keys, and PCP's token), the catalogue of models, opencode beside it as the agent's user, then the MCP door as this
  * server's own user. The order matters: the key and the MCP token are read
  * while root, opencode gets neither, and root is given up before the first
  * request is served.
@@ -54,7 +54,11 @@ const dirs = layout(config.dataDir)
 const users = isRoot()
   ? { agent: config.agentUid, service: config.serviceUid }
   : undefined
-const proxy = await startEgressProxy({ gateways: config.gateways, logger })
+const proxy = await startEgressProxy({
+  gateways: config.gateways,
+  mcp: config.pcp,
+  logger,
+})
 const ids = new ModelIds(config.gateways)
 const catalogue = await buildCatalogue({
   gateways: config.gateways,
@@ -76,6 +80,7 @@ const env = await prepare({
     defaultModel: ids.toRef(config.defaultModel),
     models: catalogue.models,
     permissionMode: config.permissionMode,
+    pcpUrl: proxy.mcpUrl,
   }),
   users,
   env: process.env,
@@ -84,7 +89,7 @@ const env = await prepare({
 // Nothing of ours in this process's environment from here on: what is
 // needed was read into config.
 for (const name of Object.keys(process.env))
-  if (/^(GATEWAY[0-9]*_API_KEY|MCP_AUTH_TOKEN)$/.test(name))
+  if (/^(GATEWAY[0-9]*_API_KEY|MCP_AUTH_TOKEN|PCP_MCP_TOKEN)$/.test(name))
     delete process.env[name]
 
 const opencode = await startOpencode({
