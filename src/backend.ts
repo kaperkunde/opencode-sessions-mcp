@@ -44,7 +44,11 @@ import {
   type OpencodeClient,
 } from "./opencode/client.ts"
 import { ModelIds } from "./models.ts"
-import type { Catalogue, CatalogueModel } from "./opencode/catalogue.ts"
+import {
+  SMALL_CONTEXT,
+  type Catalogue,
+  type CatalogueModel,
+} from "./opencode/catalogue.ts"
 import { budgetOf, refusalText, type GatewayState } from "./opencode/proxy.ts"
 import type { Workspaces } from "./workspaces.ts"
 
@@ -274,9 +278,13 @@ function usageOf(session: OcSession): SessionUsage {
 
 /** A model's name for people, with its price per million tokens. */
 function priceLabel(m: CatalogueModel): string {
-  if (!m.price) return m.label
+  const label =
+    m.contextFrom && m.context < SMALL_CONTEXT
+      ? `${m.label} (small context: ${Math.round(m.context / 1024)}k)`
+      : m.label
+  if (!m.price) return label
   const usd = (n: number) => `$${n.toFixed(2)}`
-  return `${m.label} (${usd(m.price.input)} in / ${usd(m.price.output)} out per 1M tokens)`
+  return `${label} (${usd(m.price.input)} in / ${usd(m.price.output)} out per 1M tokens)`
 }
 
 /** The tools opencode gives a session (its permission actions), for provider_info. */
@@ -927,13 +935,13 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
             models: catalogue.models.map((m) => ({
               id: m.id,
               label: priceLabel(m),
-              context_tokens: m.context,
+              context_tokens: m.contextFrom ? m.context : null,
               tools: m.tools,
               vision: m.vision,
               default: m.id === fallback,
             })),
             note: catalogue.notes.length
-              ? catalogue.notes.join(" ").slice(0, 2000)
+              ? catalogue.notes.join(" ").slice(0, 4000)
               : null,
           }
         }

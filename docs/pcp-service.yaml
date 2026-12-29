@@ -44,6 +44,9 @@ env:
   - name: PRICES
     description: "Optional prices in USD per million tokens, for the list of models and the cost of sessions: model=input/output, comma-separated (anthropic/claude-sonnet-5-6=2/10). A gateway that gives prices (Featherless) needs none."
     plain: true
+  - name: MODEL_LIMITS
+    description: "Optional context window and longest answer in tokens, for models whose gateway does not say (ORQ): model=context/output, comma-separated (anthropic/claude-sonnet-5-6=1000000/32000). Others get the gateway's, else 128000/8192."
+    plain: true
   - name: PROBE_MODELS
     description: "on tries each model with one small tool call when the service starts, and lists only those that call the tool (DEFAULT_MODEL always). off (the default) tries none."
     plain: true

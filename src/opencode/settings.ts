@@ -62,7 +62,7 @@ function modelEntry(m: CatalogueModel): Record<string, unknown> {
       input: m.vision ? ["text", "image"] : ["text"],
       output: ["text"],
     },
-    ...(m.context ? { limit: { context: m.context } } : {}),
+    limit: { context: m.context, output: m.output },
     ...(m.price
       ? { cost: { input: m.price.input, output: m.price.output } }
       : {}),

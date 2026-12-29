@@ -68,6 +68,9 @@ describe("config", () => {
     ],
     [{ PRICES: "openai/gpt-5.4-mini=cheap" }, /PRICES/],
     [{ PROBE_MODELS: "1" }, /PROBE_MODELS/],
+    [{ MODEL_LIMITS: "a/b=big" }, /MODEL_LIMITS/],
+    [{ MODEL_LIMITS: "a/b=32768/32768" }, /MODEL_LIMITS/],
+    [{ MODEL_LIMITS: "a/b=512" }, /MODEL_LIMITS/],
   ])("refuses %o, naming the variable", (change, message) => {
     expect(() => loadConfig({ ...base, ...change })).toThrow(ConfigError)
     expect(() => loadConfig({ ...base, ...change })).toThrow(message)
@@ -100,6 +103,8 @@ describe("config with more gateways", () => {
     DEFAULT_MODEL: "featherless/moonshotai/Kimi-K3",
     PRICES: "openai/gpt-5.4-mini=0.25/2, featherless/moonshotai/Kimi-K3=3/15",
     PROBE_MODELS: "on",
+    MODEL_LIMITS:
+      "anthropic/claude-sonnet-5-6=1000000/32000, featherless/AskVenice/venice-uncensored=32768",
   }
 
   it("reads each gateway, its key, its list and the prices", () => {
@@ -126,6 +131,10 @@ describe("config with more gateways", () => {
       "featherless/moonshotai/Kimi-K3": { input: 3, output: 15 },
     })
     expect(config.probeModels).toBe(true)
+    expect(config.limits).toEqual({
+      "anthropic/claude-sonnet-5-6": { context: 1000000, output: 32000 },
+      "featherless/AskVenice/venice-uncensored": { context: 32768 },
+    })
   })
 
   it("routes ids by their first part, the main gateway's bare", () => {
@@ -158,7 +167,9 @@ describe("opencode's settings", () => {
     model: over.id,
     providerID: "gateway",
     label: over.id,
-    context: null,
+    context: 128000,
+    output: 8192,
+    contextFrom: null,
     tools: null,
     vision: null,
     price: null,
@@ -188,6 +199,8 @@ describe("opencode's settings", () => {
         model: "moonshotai/Kimi-K3",
         providerID: "gateway-featherless",
         context: 262144,
+        output: 32768,
+        contextFrom: "gateway",
         vision: true,
         price: { input: 3, output: 15 },
       }),
@@ -217,7 +230,7 @@ describe("opencode's settings", () => {
       providers["gateway-featherless"].models["moonshotai/Kimi-K3"],
     ).toMatchObject({
       capabilities: { tools: true, input: ["text", "image"] },
-      limit: { context: 262144 },
+      limit: { context: 262144, output: 32768 },
       cost: { input: 3, output: 15 },
     })
   })

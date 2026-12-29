@@ -27,6 +27,9 @@ export type Gateway = {
 /** USD per million tokens. */
 export type Price = { input: number; output: number }
 
+/** A model's context window and longest answer, in tokens. */
+export type Limits = { context: number; output?: number }
+
 export type Config = {
   /** The main gateway first, then GATEWAY2… in order. */
   gateways: Gateway[]
@@ -38,6 +41,8 @@ export type Config = {
   defaultModel: string
   /** Prices from PRICES, by the id callers use; they win over a gateway's. */
   prices: Record<string, Price>
+  /** Limits from MODEL_LIMITS, by the id callers use; they win over a gateway's. */
+  limits: Record<string, Limits>
   /** Whether each model is tried with one small tool call at start. */
   probeModels: boolean
   /** What opencode asks before (settings.ts permissionRules). */
@@ -143,6 +148,33 @@ function prices(env: Env): Record<string, Price> {
         "PRICES is a comma-separated list of <model id>=<input>/<output> in USD per million tokens, such as openai/gpt-5.4-mini=0.25/2.",
       )
     out[id] = { input: Number(price[1]), output: Number(price[2]) }
+  }
+  return out
+}
+
+const LIMITS = /^([0-9]{3,8})(?:\/([0-9]{2,7}))?$/
+
+/** MODEL_LIMITS: `<model id>=<context>/<output>` in tokens, comma-separated. */
+function limits(env: Env): Record<string, Limits> {
+  const out: Record<string, Limits> = {}
+  for (const entry of (trimmed(env, "MODEL_LIMITS") ?? "").split(",")) {
+    if (!entry.trim()) continue
+    const at = entry.lastIndexOf("=")
+    const id = entry.slice(0, at).trim()
+    const m = LIMITS.exec(entry.slice(at + 1).trim())
+    const context = Number(m?.[1])
+    const output = m?.[2] ? Number(m[2]) : undefined
+    if (
+      at < 1 ||
+      !MODEL_ID.test(id) ||
+      !m ||
+      context < 1024 ||
+      (output !== undefined && (output < 16 || output >= context))
+    )
+      throw new ConfigError(
+        "MODEL_LIMITS is a comma-separated list of <model id>=<context>/<output> in tokens, the output less than the context, such as featherless/AskVenice/venice-uncensored=32768/4096 (the output may be left out).",
+      )
+    out[id] = output === undefined ? { context } : { context, output }
   }
   return out
 }
@@ -261,6 +293,7 @@ export function loadConfig(env: Env = process.env): Config {
     gateways,
     defaultModel,
     prices: prices(env),
+    limits: limits(env),
     probeModels: onOff(env, "PROBE_MODELS", "off"),
     permissionMode,
     workspaceRepo,

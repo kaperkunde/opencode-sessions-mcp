@@ -42,7 +42,7 @@ import type { Logger } from "./log.ts"
  */
 
 export const SERVER_NAME = "opencode-sessions-mcp"
-export const SERVER_VERSION = "0.1.0"
+export { SERVER_VERSION } from "./version.ts"
 const MAX_BODY_BYTES = 1024 * 1024
 /** Where the plain-HTTP door is mounted. */
 export const API_BASE = "/api/sessions-v0"

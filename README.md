@@ -100,6 +100,7 @@ In PCP, launch it as a service from `docs/pcp-service.yaml`. The variables:
 | `GATEWAYn_MODELS`        | Its models, as it names them.                                                                                       |
 | `GATEWAYn_DISCOVER`      | `on` adds the tool-capable models its `/models` lists; `off` (default) keeps to `GATEWAYn_MODELS`.                  |
 | `PRICES`                 | `model=input/output` in USD per million tokens, comma-separated; wins over a gateway's own.                         |
+| `MODEL_LIMITS`           | `model=context/output` in tokens, comma-separated; wins over a gateway's. Without either, 128000/8192.              |
 | `PROBE_MODELS`           | `on` tries each model with one small tool call at start and lists only those that call it (`DEFAULT_MODEL` always). |
 | `PERMISSION_MODE`        | `edits` (default: shell, web and outside-the-worktree ask), `ask` (edits too), `auto` (nothing asks).               |
 | `WORKSPACE_REPO`         | `owner/name`, cloned at start.                                                                                      |
@@ -114,7 +115,14 @@ names (`MODELS`, `GATEWAYn_MODELS`) and `DEFAULT_MODEL`, whatever its `/models`
 says; with discovery on, what its `/models` adds (only the models it marks for
 tool use, where it marks them, at most 200); each model's own record where the
 gateway has one (`GET /models/<id>`: context, tool use, image input, price);
-and with `PROBE_MODELS=on`, one small tool call per model. A model a gateway
+and with `PROBE_MODELS=on`, one tiny tool call per model (16 tokens at most,
+four at once, a pass or a clear failure kept for the container's life; a
+gateway that refuses one, out of credit say, is said once and its models are
+listed untried). Every model gets a context window and a longest answer: the
+owner's `MODEL_LIMITS`, else the gateway's record, else 128000 and 8192; an
+answer is at most a quarter of the context (never below 2048), so a prompt and
+its answer fit. A model under 64k tokens of context is marked small for agent
+work: opencode's own prompt takes a good part of it. A model a gateway
 marks as not for tools is left out unless a probe passes; what was left out is
 in `list_models`'s note. The main gateway's models keep their ids as it names
 them; another gateway's carry its name in front, and the proxy sends each to
@@ -159,8 +167,10 @@ GATEWAY2_API_KEY=<your Featherless API key, as a PCP secret>
 GATEWAY2_MODELS=moonshotai/Kimi-K3,moonshotai/Kimi-K2.7-Code,deepseek-ai/DeepSeek-V4-Flash
 ```
 
-Featherless serves each model's record (`/models/<id>`: context, `tool_use`,
-prices per million tokens), so its models need no `PRICES`. Its `/models` lists
+Featherless serves each model's record (`/models/<id>`: context,
+`max_completion_tokens`, `tool_use`, prices), so its models need no `PRICES` or
+`MODEL_LIMITS`. It answers Node's own user agent with 404, so every request to
+a gateway carries this server's (`opencode-sessions-mcp/<version>`). Its `/models` lists
 tens of thousands of models: keep `GATEWAY2_DISCOVER` off and name them. Out of
 credit is a 402, which the session and `session_status` report as
 `The gateway featherless is out of credit`.

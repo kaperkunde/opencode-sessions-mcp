@@ -28,6 +28,7 @@ import type { AddressInfo } from "node:net"
 export interface FakeRequest {
   path: string
   authorization: string | undefined
+  userAgent?: string | undefined
   body: Record<string, unknown>
 }
 
@@ -43,6 +44,7 @@ export interface FakeGateway {
 export interface FakeRecord {
   id: string
   context_length?: number
+  max_completion_tokens?: number
   features?: { tool_use?: boolean; image_input?: boolean }
   /** USD per million tokens. */
   price?: { input: number; output: number }
@@ -51,6 +53,10 @@ export interface FakeRecord {
 export interface FakeOptions {
   models?: string[]
   records?: FakeRecord[]
+  /** Models that never call a tool: they answer in text. */
+  noTools?: string[]
+  /** Every completion answers this status (402: out of credit). */
+  status?: number
   /** When set, a request without `Bearer <key>` gets a 401. */
   key?: string
   port?: number
@@ -140,6 +146,9 @@ export const startFakeGateway = async (
     object: "model",
     owned_by: "fake",
     context_length: r.context_length ?? 32768,
+    ...(r.max_completion_tokens
+      ? { max_completion_tokens: r.max_completion_tokens }
+      : {}),
     features: r.features ?? {},
     ...(r.price
       ? {
@@ -168,13 +177,28 @@ export const startFakeGateway = async (
       res.end(JSON.stringify(requests))
       return
     }
-    requests.push({ path, authorization: req.headers.authorization, body })
+    requests.push({
+      path,
+      authorization: req.headers.authorization,
+      userAgent: req.headers["user-agent"],
+      body,
+    })
     if (options.key && req.headers.authorization !== `Bearer ${options.key}`) {
       res.writeHead(401, { "content-type": "application/json" })
       res.end(JSON.stringify({ error: { message: "bad key", type: "auth" } }))
       return
     }
     const one = /\/models\/(.+)$/.exec(path)
+    // As Featherless does: Node's own user agent gets 404 "Gone.".
+    if (
+      options.records &&
+      req.method === "GET" &&
+      /^(node|undici)\b/i.test(req.headers["user-agent"] ?? "")
+    ) {
+      res.writeHead(404, { "content-type": "text/plain" })
+      res.end("Gone.")
+      return
+    }
     if (req.method === "GET" && one) {
       const record = options.records?.find(
         (r) => r.id === decodeURIComponent(one[1]!),
@@ -206,7 +230,11 @@ export const startFakeGateway = async (
     }
     const id = `chatcmpl-${++n}`
     const model = String(body.model ?? models[0])
-    const p = plan((body.messages as Message[] | undefined) ?? [])
+    const p: Plan = options.status
+      ? { status: options.status }
+      : options.noTools?.includes(String(body.model))
+        ? { text: "I cannot call tools." }
+        : plan((body.messages as Message[] | undefined) ?? [])
     if (p.status) {
       res.writeHead(p.status, {
         "content-type": "application/json",

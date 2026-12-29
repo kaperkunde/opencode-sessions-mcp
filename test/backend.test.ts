@@ -235,6 +235,8 @@ describe("more gateways", () => {
     providerID: "gateway-featherless",
     label: "moonshotai/Kimi-K3",
     context: 262144,
+    output: 32768,
+    contextFrom: "gateway",
     tools: true,
     vision: false,
     price: { input: 3, output: 15 },
@@ -263,6 +265,8 @@ describe("more gateways", () => {
             model: "fake/coder",
             providerID: "gateway",
             label: "fake/coder",
+            context: 32768,
+            output: 8192,
             price: null,
           },
           kimi,
@@ -275,7 +279,12 @@ describe("more gateways", () => {
   it("lists the catalogue, priced, with what was left out", async () => {
     const { models, note } = await call("list_models")
     expect(models).toEqual([
-      expect.objectContaining({ id: "fake/coder", default: true }),
+      expect.objectContaining({
+        id: "fake/coder",
+        label: "fake/coder (small context: 32k)",
+        context_tokens: 32768,
+        default: true,
+      }),
       {
         id: "featherless/moonshotai/Kimi-K3",
         label: "moonshotai/Kimi-K3 ($3.00 in / $15.00 out per 1M tokens)",

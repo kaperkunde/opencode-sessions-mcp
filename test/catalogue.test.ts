@@ -2,7 +2,13 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
 import type { Gateway } from "../src/config.ts"
 import { createLogger } from "../src/log.ts"
-import { buildCatalogue } from "../src/opencode/catalogue.ts"
+import {
+  PROBE_MAX_TOKENS,
+  ProbeCache,
+  buildCatalogue,
+  limitsOf,
+} from "../src/opencode/catalogue.ts"
+import { USER_AGENT } from "../src/version.ts"
 import { startEgressProxy, type EgressProxy } from "../src/opencode/proxy.ts"
 import { startFakeGateway, type FakeGateway } from "./fake-openai.ts"
 
@@ -39,6 +45,7 @@ beforeAll(async () => {
       {
         id: "moonshotai/Kimi-K3",
         context_length: 262144,
+        max_completion_tokens: 32768,
         features: { tool_use: true },
         price: { input: 3, output: 15 },
       },
@@ -91,13 +98,27 @@ describe("the catalogue", () => {
       providerID: "gateway-featherless",
       model: "moonshotai/Kimi-K3",
       context: 262144,
+      output: 32768,
+      contextFrom: "gateway",
       tools: true,
       vision: false,
       price: { input: 3, output: 15 },
     })
+    expect(mini).toMatchObject({
+      context: 128000,
+      output: 8192,
+      contextFrom: null,
+    })
     expect(notes).toEqual([
       "featherless/moonshotai/Kimi-K3.1-Pro: left out, featherless does not mark it for tool use (PROBE_MODELS=on tries it).",
+      "No context known for anthropic/claude-sonnet-4-6, openai/gpt-5.4-mini, nvidia/odd-one: opencode assumes 128,000 tokens (MODEL_LIMITS sets it).",
     ])
+    // Not Node's own user agent, which Featherless answers 404 "Gone.".
+    expect(
+      featherless.requests
+        .filter((r) => r.path.includes("/models/"))
+        .every((r) => r.userAgent === USER_AGENT),
+    ).toBe(true)
   })
 
   it("adds only a gateway's tool-capable models when it discovers", async () => {
@@ -117,7 +138,7 @@ describe("the catalogue", () => {
     ])
   })
 
-  it("keeps a model that calls the tool when tried, and drops one that does not", async () => {
+  it("keeps a model that calls the tool when tried, and one that could not answer", async () => {
     const broken: Gateway = {
       name: "broken",
       baseUrl: "http://127.0.0.1:9/v1",
@@ -136,6 +157,7 @@ describe("the catalogue", () => {
         probe: true,
         proxy: p,
         logger,
+        probeCache: new ProbeCache(null),
       })
       // Tried, Kimi-K3.1-Pro calls the tool: listed after all.
       expect(models.map((m) => m.id)).toEqual([
@@ -144,20 +166,161 @@ describe("the catalogue", () => {
         "nvidia/odd-one",
         "featherless/moonshotai/Kimi-K3",
         "featherless/moonshotai/Kimi-K3.1-Pro",
+        "broken/x/y",
       ])
       expect(models.find((m) => m.id.endsWith("K3.1-Pro"))).toMatchObject({
         tools: true,
         probe: "passed",
         vision: true,
       })
-      expect(notes.join("\n")).toContain(
-        "broken/x/y: left out, it did not call a tool when tried",
-      )
+      // It did not answer: listed untried, not dropped.
+      expect(models.at(-1)!.probe).toBe("inconclusive")
+      expect(notes.join("\n")).toContain("Listed untried (no clear answer")
       expect(notes.join("\n")).toContain(
         "broken: its model list did not answer",
       )
     } finally {
       await p.close()
     }
+  })
+
+  it("probes tiny, a few at once, keeps what it found, and drops a model that answers in text", async () => {
+    const g = await startFakeGateway({ key: "k", noTools: ["no/tools"] })
+    const gw: Gateway = {
+      name: "gateway",
+      baseUrl: g.url,
+      apiKey: "k",
+      models: ["a/one", "b/two", "c/three", "d/four", "e/five", "no/tools"],
+      discover: false,
+    }
+    const p = await startEgressProxy({ gateways: [gw], logger })
+    const cache = new ProbeCache(null)
+    try {
+      const first = await buildCatalogue({
+        gateways: [gw],
+        defaultModel: "a/one",
+        prices: {},
+        probe: true,
+        proxy: p,
+        logger,
+        probeCache: cache,
+      })
+      expect(first.models.map((m) => m.id)).not.toContain("no/tools")
+      expect(first.notes.join("\n")).toContain(
+        "no/tools: left out, it did not call a tool when tried",
+      )
+      const probes = g.completions()
+      expect(probes).toHaveLength(6)
+      for (const r of probes) {
+        expect(r.body.max_tokens).toBe(PROBE_MAX_TOKENS)
+        expect(r.body.tools).toHaveLength(1)
+      }
+      // Again in the same container: nothing is tried twice.
+      await buildCatalogue({
+        gateways: [gw],
+        defaultModel: "a/one",
+        prices: {},
+        probe: true,
+        proxy: p,
+        logger,
+        probeCache: cache,
+      })
+      expect(g.completions()).toHaveLength(6)
+    } finally {
+      await p.close()
+      await g.close()
+    }
+  })
+
+  it("says once that a gateway is out of credit, and lists its models untried", async () => {
+    const broke = await startFakeGateway({
+      key: "k",
+      status: 402,
+      records: Array.from({ length: 12 }, (_, i) => ({
+        id: `org/model-${i}`,
+        context_length: 32768,
+        features: { tool_use: true },
+      })),
+    })
+    const gw: Gateway = {
+      name: "featherless",
+      baseUrl: broke.url,
+      apiKey: "k",
+      models: Array.from({ length: 12 }, (_, i) => `org/model-${i}`),
+      discover: false,
+    }
+    const main: Gateway = { ...ORQ, models: [], discover: false }
+    const p = await startEgressProxy({ gateways: [main, gw], logger })
+    try {
+      const { models, notes } = await buildCatalogue({
+        gateways: [main, gw],
+        defaultModel: "openai/gpt-5.4-mini",
+        prices: {},
+        probe: true,
+        proxy: p,
+        logger,
+        probeCache: new ProbeCache(null),
+      })
+      const theirs = models.filter((m) => m.gateway === "featherless")
+      expect(theirs).toHaveLength(12)
+      expect(theirs.every((m) => m.probe === "refused")).toBe(true)
+      expect(notes.filter((n) => n.includes("out of credit"))).toEqual([
+        "featherless is out of credit (402) when its models were tried: they are listed untried.",
+      ])
+      // At most the probes already under way when the first 402 came.
+      expect(broke.completions().length).toBeLessThanOrEqual(4)
+      // Their 32k context is said to be small, and their output fits it.
+      expect(notes[0]).toMatch(/^Small context for agent work/)
+      expect(theirs[0]).toMatchObject({ context: 32768, output: 8192 })
+    } finally {
+      await p.close()
+      await broke.close()
+    }
+  })
+})
+
+describe("limits", () => {
+  it("cap the output so a prompt and its answer fit", () => {
+    expect(limitsOf(undefined, { context: 32768, output: null })).toEqual({
+      context: 32768,
+      output: 8192,
+      from: "gateway",
+    })
+    expect(limitsOf(undefined, { context: 262144, output: 32768 })).toEqual({
+      context: 262144,
+      output: 32768,
+      from: "gateway",
+    })
+    expect(limitsOf(undefined, { context: 16384, output: 16384 }).output).toBe(
+      4096,
+    )
+    // Never below 2048 where there is room; half a tiny context.
+    expect(limitsOf(undefined, { context: 6000, output: null }).output).toBe(
+      2048,
+    )
+    expect(limitsOf(undefined, { context: 2048, output: null }).output).toBe(
+      1024,
+    )
+    expect(limitsOf(undefined, { context: null, output: null })).toEqual({
+      context: 128000,
+      output: 8192,
+      from: null,
+    })
+  })
+
+  it("take MODEL_LIMITS as given, over the gateway's", () => {
+    expect(
+      limitsOf(
+        { context: 32768, output: 2000 },
+        { context: 8192, output: 4096 },
+      ),
+    ).toEqual({ context: 32768, output: 2000, from: "MODEL_LIMITS" })
+    expect(
+      limitsOf({ context: 1000000 }, { context: null, output: null }),
+    ).toEqual({
+      context: 1000000,
+      output: 8192,
+      from: "MODEL_LIMITS",
+    })
   })
 })

@@ -8,6 +8,7 @@ type AddressInfo = { port: number }
 import { Readable } from "node:stream"
 
 import type { Logger } from "../log.ts"
+import { USER_AGENT } from "../version.ts"
 
 /**
  * The gateway keys never enter opencode. Each of opencode's providers
@@ -186,6 +187,14 @@ export async function startEgressProxy(options: {
       const value = req.headers[name]
       if (typeof value === "string") headers.set(name, value)
     }
+    // opencode's own user agent where it sent one, else this server's.
+    const agent = req.headers["user-agent"]
+    headers.set(
+      "user-agent",
+      typeof agent === "string" && agent && !/^(node|undici)\b/i.test(agent)
+        ? agent.slice(0, 200)
+        : USER_AGENT,
+    )
     if (gateway.apiKey) headers.set("authorization", `Bearer ${gateway.apiKey}`)
     const abort = new AbortController()
     const timer = setTimeout(() => abort.abort(), UPSTREAM_TIMEOUT_MS)
@@ -295,7 +304,10 @@ export async function startEgressProxy(options: {
       )
     )
       throw new Error("not a gateway route")
-    const headers = new Headers({ accept: "application/json" })
+    const headers = new Headers({
+      accept: "application/json",
+      "user-agent": USER_AGENT,
+    })
     if (options.body !== undefined)
       headers.set("content-type", "application/json")
     if (gateway.apiKey) headers.set("authorization", `Bearer ${gateway.apiKey}`)

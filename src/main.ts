@@ -61,6 +61,7 @@ const catalogue = await buildCatalogue({
   defaultModel: config.defaultModel,
   prices: config.prices,
   probe: config.probeModels,
+  limits: config.limits,
   proxy,
   logger,
 })
