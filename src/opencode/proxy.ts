@@ -28,6 +28,13 @@ import { USER_AGENT } from "../version.ts"
  * the OpenAI-compatible routes opencode uses pass (and a model's own
  * record, for the catalogue); nothing else does.
  *
+ * The PCP token stays here the same way. With PCP configured, opencode's
+ * `pcp` MCP server is `/pcp/mcp` on this proxy, which passes MCP's
+ * streamable HTTP (POST, GET, DELETE, streamed answers) to the one
+ * configured address with the token added. Nothing the caller sends chooses
+ * the host or path, and a redirect is not followed. As with a gateway, the
+ * agent can send requests through it, never read the token.
+ *
  * A refusal (401, 402, 403, 429) is answered in this proxy's own words,
  * naming the gateway, so that the session and its caller read which
  * gateway refused and why, never the gateway's text.
@@ -53,6 +60,19 @@ const PASS_REQUEST = ["content-type", "accept"]
 const PASS_RESPONSE =
   /^(content-type|retry-after|x-request-id|x-ratelimit-[a-z0-9-]+)$/
 
+/** The one path of the MCP route. */
+const MCP_PATH = "/pcp/mcp"
+const MCP_METHODS = new Set(["POST", "GET", "DELETE"])
+/** How long for PCP's answer to begin; a stream then lasts as long as it does. */
+const MCP_ANSWER_TIMEOUT_MS = 15 * 60_000
+/** MCP's own headers (session id, protocol version, method, name) and these. */
+const MCP_REQUEST_HEADERS =
+  /^(content-type|accept|last-event-id|mcp-[a-z0-9-]+)$/
+const MCP_RESPONSE_HEADERS =
+  /^(content-type|cache-control|retry-after|allow|mcp-[a-z0-9-]+)$/
+
+export type ProxiedMcp = { url: string; token: string }
+
 export type GatewayState = {
   lastStatus: number | null
   lastAt: number | null
@@ -70,6 +90,8 @@ export type EgressProxy = {
   baseUrl: string
   /** Any gateway's: `/v1` for the main one, `/g/<name>/v1` for another. */
   baseUrlOf(name: string): string
+  /** The MCP server's address as opencode is told; undefined without one. */
+  mcpUrl?: string
   /** The main gateway's state. */
   state: GatewayState
   states: Map<string, GatewayState>
@@ -85,6 +107,39 @@ export type EgressProxy = {
     options?: { body?: unknown; timeoutMs?: number; maxBytes?: number },
   ): Promise<{ status: number; json: unknown }>
   close(): Promise<void>
+}
+
+/** opencode's own user agent where it sent one, else this server's. */
+function userAgent(req: IncomingMessage): string {
+  const agent = req.headers["user-agent"]
+  return typeof agent === "string" && agent && !/^(node|undici)\b/i.test(agent)
+    ? agent.slice(0, 200)
+    : USER_AGENT
+}
+
+/** The request's body as a stream, cut off past the limit. */
+function bodyOf(req: IncomingMessage): ReadableStream {
+  let size = 0
+  return Readable.toWeb(
+    req.on("data", (chunk: Buffer) => {
+      size += chunk.length
+      if (size > MAX_REQUEST_BYTES) req.destroy()
+    }),
+  ) as ReadableStream
+}
+
+/** The answer's body, passed on as it comes. */
+function pipeBody(response: Response, res: ServerResponse) {
+  if (!response.body) {
+    res.end()
+    return
+  }
+  const stream = Readable.fromWeb(
+    response.body as import("node:stream/web").ReadableStream,
+  )
+  res.on("close", () => stream.destroy())
+  stream.on("error", () => res.destroy())
+  stream.pipe(res)
 }
 
 /** A refusal in plain words, naming the gateway. */
@@ -133,6 +188,7 @@ async function codeOf(response: Response): Promise<string | null> {
 
 export async function startEgressProxy(options: {
   gateways: ProxiedGateway[]
+  mcp?: ProxiedMcp
   logger: Logger
 }): Promise<EgressProxy> {
   const gateways = options.gateways.map((g) => ({
@@ -161,8 +217,72 @@ export async function startEgressProxy(options: {
     return gateway ? { gateway, route: m![2]! } : null
   }
 
+  /** opencode's `pcp` MCP server: to the configured address and nowhere else. */
+  async function forwardMcp(
+    mcp: ProxiedMcp,
+    req: IncomingMessage,
+    res: ServerResponse,
+  ) {
+    const method = req.method ?? ""
+    if (!MCP_METHODS.has(method)) {
+      res.writeHead(405, { allow: "GET, POST, DELETE" }).end()
+      return
+    }
+    if (Number(req.headers["content-length"] ?? 0) > MAX_REQUEST_BYTES) {
+      res.writeHead(413).end()
+      return
+    }
+    const headers = new Headers()
+    for (const [name, value] of Object.entries(req.headers))
+      if (MCP_REQUEST_HEADERS.test(name) && typeof value === "string")
+        headers.set(name, value)
+    headers.set("user-agent", userAgent(req))
+    headers.set("authorization", `Bearer ${mcp.token}`)
+    const abort = new AbortController()
+    const timer = setTimeout(() => abort.abort(), MCP_ANSWER_TIMEOUT_MS)
+    timer.unref()
+    res.on("close", () => abort.abort())
+    try {
+      const response = await fetch(mcp.url, {
+        method,
+        headers,
+        body: method === "POST" ? bodyOf(req) : undefined,
+        redirect: "error",
+        signal: abort.signal,
+        duplex: "half",
+      } as RequestInit)
+      clearTimeout(timer)
+      const out: Record<string, string> = {}
+      response.headers.forEach((value, name) => {
+        if (MCP_RESPONSE_HEADERS.test(name)) out[name] = value
+      })
+      if (response.status === 401 || response.status === 403) {
+        options.logger.warn("mcp_refused", { status: response.status })
+        await response.body?.cancel()
+        res.writeHead(response.status, { "content-type": "text/plain" })
+        res.end(
+          `PCP refused the service's token (${response.status}): check PCP_MCP_TOKEN.`,
+        )
+        return
+      }
+      res.writeHead(response.status, out)
+      // A stream may say nothing for a while: its headers go out now.
+      res.flushHeaders()
+      pipeBody(response, res)
+    } catch {
+      if (res.destroyed) return
+      options.logger.warn("mcp_unreachable")
+      if (!res.headersSent) res.writeHead(502).end()
+      else res.destroy()
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   async function forward(req: IncomingMessage, res: ServerResponse) {
     const target = req.url ?? ""
+    if (options.mcp && target === MCP_PATH)
+      return forwardMcp(options.mcp, req, res)
     const path = target.split("?")[0]!
     const routed = target.includes("..") ? null : routeOf(path)
     if (
@@ -187,29 +307,13 @@ export async function startEgressProxy(options: {
       const value = req.headers[name]
       if (typeof value === "string") headers.set(name, value)
     }
-    // opencode's own user agent where it sent one, else this server's.
-    const agent = req.headers["user-agent"]
-    headers.set(
-      "user-agent",
-      typeof agent === "string" && agent && !/^(node|undici)\b/i.test(agent)
-        ? agent.slice(0, 200)
-        : USER_AGENT,
-    )
+    headers.set("user-agent", userAgent(req))
     if (gateway.apiKey) headers.set("authorization", `Bearer ${gateway.apiKey}`)
     const abort = new AbortController()
     const timer = setTimeout(() => abort.abort(), UPSTREAM_TIMEOUT_MS)
     timer.unref()
     res.on("close", () => abort.abort())
-    let size = 0
-    const body =
-      req.method === "POST"
-        ? (Readable.toWeb(
-            req.on("data", (chunk: Buffer) => {
-              size += chunk.length
-              if (size > MAX_REQUEST_BYTES) req.destroy()
-            }),
-          ) as ReadableStream)
-        : undefined
+    const body = req.method === "POST" ? bodyOf(req) : undefined
     try {
       const response = await fetch(`${gateway.baseUrl}${route}`, {
         method: req.method,
@@ -260,16 +364,7 @@ export async function startEgressProxy(options: {
         return
       }
       res.writeHead(response.status, out)
-      if (!response.body) {
-        res.end()
-        return
-      }
-      const stream = Readable.fromWeb(
-        response.body as import("node:stream/web").ReadableStream,
-      )
-      res.on("close", () => stream.destroy())
-      stream.on("error", () => res.destroy())
-      stream.pipe(res)
+      pipeBody(response, res)
     } catch {
       options.logger.warn("gateway_unreachable", { gateway: gateway.name })
       if (!res.headersSent) {
@@ -355,6 +450,7 @@ export async function startEgressProxy(options: {
   const origin = `http://127.0.0.1:${port}`
   return {
     baseUrl: `${origin}/v1`,
+    mcpUrl: options.mcp ? `${origin}${MCP_PATH}` : undefined,
     baseUrlOf: (name) =>
       name === gateways[0]!.name ? `${origin}/v1` : `${origin}/g/${name}/v1`,
     state: states.get(gateways[0]!.name)!,

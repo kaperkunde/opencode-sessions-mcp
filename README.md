@@ -31,6 +31,7 @@ PCP ──MCP──▶ :8080 this server (uid 10001)
              127.0.0.1:<port> egress proxy (in this server) ──Bearer <key>──▶ gateway
                                   /v1/…  → the main gateway, its key
                                   /g/<name>/v1/… → a second one, its own key
+                                  /pcp/mcp → PCP's MCP server, its token
 ```
 
 ## Tools
@@ -81,31 +82,53 @@ Each checked against opencode 2.7.0 and a fake gateway (`test/live`).
 | start, workspaces              | clone (git, once per repository) → `POST /api/worktree` (runs the project's setup script) → a branch `ocs/<name>` → `POST /api/session` in it → the task                                                                                                                            | emulated    |
 | environments                   | workspace templates kept by this server: a setup script and a toolchain check; network is the container's                                                                                                                                                                           | emulated    |
 | extra repositories             | refused for now                                                                                                                                                                                                                                                                     | unsupported |
-| connectors                     | not given to self-hosted sessions yet                                                                                                                                                                                                                                               | unsupported |
+| connectors                     | not chosen per session; with `PCP_MCP_URL` and `PCP_MCP_TOKEN` every session has PCP's tools (below)                                                                                                                                                                                | unsupported |
 
 ## Setup
 
 In PCP, launch it as a service from `docs/pcp-service.yaml`. The variables:
 
-| Variable                 | What                                                                                                                |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------- |
-| `GATEWAY_BASE_URL`       | The OpenAI-compatible address (required).                                                                           |
-| `GATEWAY_API_KEY`        | The gateway's key, a secret. Only the proxy sends it.                                                               |
-| `GATEWAY_NAME`           | Its name in messages (`orq`); `gateway` when unset.                                                                 |
-| `DEFAULT_MODEL`          | The model new sessions use (required), as the catalogue names it. One with tool calling.                            |
-| `MODELS`                 | The gateway's models, comma-separated, listed whatever its `/models` says.                                          |
-| `DISCOVER_MODELS`        | `on` (default) adds what the gateway's `/models` lists; `off` keeps to `MODELS` and `DEFAULT_MODEL`.                |
-| `GATEWAY2_NAME` (to `4`) | A second (third, fourth) gateway: its name, the prefix of its models' ids (`featherless/moonshotai/Kimi-K3`).       |
-| `GATEWAYn_BASE_URL`      | Its address.                                                                                                        |
-| `GATEWAYn_API_KEY`       | Its key, a secret, held by the proxy alone.                                                                         |
-| `GATEWAYn_MODELS`        | Its models, as it names them.                                                                                       |
-| `GATEWAYn_DISCOVER`      | `on` adds the tool-capable models its `/models` lists; `off` (default) keeps to `GATEWAYn_MODELS`.                  |
-| `PRICES`                 | `model=input/output` in USD per million tokens, comma-separated; wins over a gateway's own.                         |
-| `MODEL_LIMITS`           | `model=context/output` in tokens, comma-separated; wins over a gateway's. Without either, 128000/8192.              |
-| `PROBE_MODELS`           | `on` tries each model with one small tool call at start and lists only those that call it (`DEFAULT_MODEL` always). |
-| `PERMISSION_MODE`        | `edits` (default: shell, web and outside-the-worktree ask), `ask` (edits too), `auto` (nothing asks).               |
-| `WORKSPACE_REPO`         | `owner/name`, cloned at start.                                                                                      |
-| `MCP_AUTH_TOKEN`         | PCP makes it. `MCP_ALLOWED_HOSTS` only off loopback.                                                                |
+| Variable                 | What                                                                                                                     |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
+| `GATEWAY_BASE_URL`       | The OpenAI-compatible address (required).                                                                                |
+| `GATEWAY_API_KEY`        | The gateway's key, a secret. Only the proxy sends it.                                                                    |
+| `GATEWAY_NAME`           | Its name in messages (`orq`); `gateway` when unset.                                                                      |
+| `DEFAULT_MODEL`          | The model new sessions use (required), as the catalogue names it. One with tool calling.                                 |
+| `MODELS`                 | The gateway's models, comma-separated, listed whatever its `/models` says.                                               |
+| `DISCOVER_MODELS`        | `on` (default) adds what the gateway's `/models` lists; `off` keeps to `MODELS` and `DEFAULT_MODEL`.                     |
+| `GATEWAY2_NAME` (to `4`) | A second (third, fourth) gateway: its name, the prefix of its models' ids (`featherless/moonshotai/Kimi-K3`).            |
+| `GATEWAYn_BASE_URL`      | Its address.                                                                                                             |
+| `GATEWAYn_API_KEY`       | Its key, a secret, held by the proxy alone.                                                                              |
+| `GATEWAYn_MODELS`        | Its models, as it names them.                                                                                            |
+| `GATEWAYn_DISCOVER`      | `on` adds the tool-capable models its `/models` lists; `off` (default) keeps to `GATEWAYn_MODELS`.                       |
+| `PRICES`                 | `model=input/output` in USD per million tokens, comma-separated; wins over a gateway's own.                              |
+| `MODEL_LIMITS`           | `model=context/output` in tokens, comma-separated; wins over a gateway's. Without either, 128000/8192.                   |
+| `PROBE_MODELS`           | `on` tries each model with one small tool call at start and lists only those that call it (`DEFAULT_MODEL` always).      |
+| `PERMISSION_MODE`        | `edits` (default: shell, web and outside-the-worktree ask), `ask` (edits and most PCP tools too), `auto` (nothing asks). |
+| `PCP_MCP_URL`            | PCP's streamable HTTP MCP address (https), for PCP's tools in sessions. With `PCP_MCP_TOKEN`, or neither.                |
+| `PCP_MCP_TOKEN`          | The token for it, a secret. Only the proxy sends it.                                                                     |
+| `WORKSPACE_REPO`         | `owner/name`, cloned at start.                                                                                           |
+| `MCP_AUTH_TOKEN`         | PCP makes it. `MCP_ALLOWED_HOSTS` only off loopback.                                                                     |
+
+### PCP's tools in sessions
+
+With `PCP_MCP_URL` and `PCP_MCP_TOKEN` set, opencode's config gets a remote MCP
+server `pcp` (no OAuth; its tools offered directly, not through opencode's Code
+Mode), whose address is the egress proxy. The proxy sends MCP's streamable HTTP
+to that one address with the token added, and follows no redirect. opencode
+names the tools `pcp_search`, `pcp_execute_read` and so on.
+
+| Mode    | PCP's tools opencode asks about                              |
+| ------- | ------------------------------------------------------------ |
+| `edits` | none: **PCP is the gate** (what the token may run, and asks) |
+| `ask`   | all but `search`, `execute_read` and `run_read`              |
+| `auto`  | none                                                         |
+
+So give the token only what a session may do without this service asking. A
+`/btw` side thread has the same tools. opencode's read-only `explore` subagent
+is denied them in `edits` mode, as every tool it does not list. The proxy
+passes a stream that says nothing for 5 minutes no longer; the client opens it
+again.
 
 ### The catalogue of models
 
@@ -225,6 +248,10 @@ or `MODELS` so it is marked as tool-calling.
   adds the key of the gateway the path names (`/v1` the main one,
   `/g/<name>/v1` another). The agent can send requests through it (it can spend), never
   read the key.
+- **Nor does PCP's token.** It is added by the same proxy, on `/pcp/mcp`
+  alone. The agent can send requests there, from its shell too, without
+  opencode's permission rules (it can use what PCP lets the token do), never
+  read the token. PCP's own rules for the token are the boundary.
 - **No password is handed to opencode.** opencode makes its own and prints it
   once; this server reads it from opencode's output.
 - **Two users.** The container starts as root, writes opencode's config
@@ -243,7 +270,7 @@ or `MODELS` so it is marked as tool-calling.
 ## Where it connects
 
 `src/opencode/client.ts` (opencode on 127.0.0.1) and `src/opencode/proxy.ts`
-(the gateways, also for the catalogue's requests at start) dial out; `src/http.ts` and the proxy listen; only
+(the gateways and PCP, also for the catalogue's requests at start) dial out; `src/http.ts` and the proxy listen; only
 `src/opencode/process.ts` starts a process (opencode). Lint enforces it. The
 agent itself reaches whatever the container's network reaches (git clones from
 github.com, models.dev for model metadata).

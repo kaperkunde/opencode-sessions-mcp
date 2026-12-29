@@ -7,7 +7,8 @@
  * a cloned repository cannot loosen the rules or add a plugin.
  *
  * It holds no secret: each provider's address is the egress proxy on
- * 127.0.0.1 and its key a placeholder (proxy.ts adds the real one). The
+ * 127.0.0.1 and its key a placeholder (proxy.ts adds the real one), and the
+ * `pcp` MCP server's address is the proxy too (it adds the token). The
  * models are the catalogue's (catalogue.ts), with their prices, so that
  * opencode counts each session's cost; opencode discovers none itself.
  */
@@ -26,6 +27,8 @@ export type SettingsInput = {
   defaultModel: { providerID: string; id: string }
   models: CatalogueModel[]
   permissionMode: PermissionMode
+  /** PCP's address on the proxy, when PCP is configured. */
+  pcpUrl?: string
 }
 
 type Rule = {
@@ -33,6 +36,14 @@ type Rule = {
   resource: string
   effect: "allow" | "ask" | "deny"
 }
+
+/**
+ * The MCP server's name in opencode's config. opencode names its tools, and
+ * their permission actions, `<server>_<tool>` (`pcp_execute_read`).
+ */
+export const PCP_SERVER = "pcp"
+/** PCP's tools that only read: not asked about in `ask` mode. */
+const PCP_READ_TOOLS = ["search", "execute_read", "run_read"]
 
 /**
  * The rules after opencode's own base policy (everything allowed, `.env`
@@ -46,8 +57,20 @@ export function permissionRules(mode: PermissionMode): Rule[] {
     rules.push({ action: "websearch", resource: "*", effect: "ask" })
     rules.push({ action: "external_directory", resource: "*", effect: "ask" })
   }
-  if (mode === "ask")
+  // PCP's tools. In `edits` mode opencode asks about none of them (its base
+  // policy allows them): PCP is the gate, deciding per token what may run
+  // and asking its owner itself. `ask` mode asks before all but the reading
+  // ones.
+  if (mode === "ask") {
     rules.push({ action: "edit", resource: "*", effect: "ask" })
+    rules.push({ action: `${PCP_SERVER}_*`, resource: "*", effect: "ask" })
+    for (const tool of PCP_READ_TOOLS)
+      rules.push({
+        action: `${PCP_SERVER}_${tool}`,
+        resource: "*",
+        effect: "allow",
+      })
+  }
   // A side question (/btw) gets a `handoff` tool that writes into the main
   // conversation once its user approves; side questions here only answer.
   rules.push({ action: "handoff", resource: "*", effect: "deny" })
@@ -95,6 +118,24 @@ export function opencodeSettings(
     model: `${input.defaultModel.providerID}/${input.defaultModel.id}`,
     providers,
     permissions: permissionRules(input.permissionMode),
+    ...(input.pcpUrl
+      ? {
+          mcp: {
+            servers: {
+              [PCP_SERVER]: {
+                type: "remote",
+                // The proxy adds the token: no header, no sign-in here.
+                url: input.pcpUrl,
+                oauth: false,
+                // Each tool its own tool, so that the rules above and a
+                // permission prompt's input are that call's; by default
+                // opencode wraps MCP tools in one that runs code.
+                codemode: false,
+              },
+            },
+          },
+        }
+      : {}),
     // Only the gateways: no other provider opencode would find on its own
     // (its free models, a cloud's credential chain).
     policies: [

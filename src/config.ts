@@ -30,6 +30,14 @@ export type Price = { input: number; output: number }
 /** A model's context window and longest answer, in tokens. */
 export type Limits = { context: number; output?: number }
 
+/** A remote MCP server (PCP) that sessions get as the `pcp` server. */
+export type Pcp = {
+  /** Its streamable HTTP address; the only one the token is sent to. */
+  url: string
+  /** Sent as `Authorization: Bearer …` by the egress proxy only. */
+  token: string
+}
+
 export type Config = {
   /** The main gateway first, then GATEWAY2… in order. */
   gateways: Gateway[]
@@ -47,6 +55,8 @@ export type Config = {
   probeModels: boolean
   /** What opencode asks before (settings.ts permissionRules). */
   permissionMode: PermissionMode
+  /** PCP's tools for sessions, when PCP_MCP_URL and PCP_MCP_TOKEN are set. */
+  pcp?: Pcp
   /** owner/name: cloned once at start, so the first session is quick. */
   workspaceRepo?: string
   /** The volume: workspaces, opencode's data, this service's state. */
@@ -114,6 +124,41 @@ function baseUrl(env: Env, name: string, example: string): string {
       `${name} is an http(s) address with no user, query or fragment.`,
     )
   return url.href.replace(/\/+$/, "")
+}
+
+/** PCP_MCP_URL and PCP_MCP_TOKEN: both or neither. */
+function pcp(env: Env): Pcp | undefined {
+  const address = trimmed(env, "PCP_MCP_URL")
+  const token = trimmed(env, "PCP_MCP_TOKEN")
+  if (address === undefined && token === undefined) return undefined
+  if (address === undefined)
+    throw new ConfigError(
+      "PCP_MCP_TOKEN is set but PCP_MCP_URL is not: set both, or neither.",
+    )
+  if (token === undefined)
+    throw new ConfigError(
+      "PCP_MCP_URL is set but PCP_MCP_TOKEN is not: set both, or neither.",
+    )
+  let url: URL
+  try {
+    url = new URL(address)
+  } catch {
+    throw new ConfigError("PCP_MCP_URL is an https address.")
+  }
+  if (
+    url.protocol !== "https:" ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  )
+    throw new ConfigError(
+      "PCP_MCP_URL is an https address with no user, query or fragment.",
+    )
+  // What an HTTP header can carry: no spaces or control characters.
+  if (!/^[\x21-\x7e]+$/.test(token))
+    throw new ConfigError("PCP_MCP_TOKEN is a token with no spaces in it.")
+  return { url: url.href, token }
 }
 
 function modelList(env: Env, name: string): string[] {
@@ -296,6 +341,7 @@ export function loadConfig(env: Env = process.env): Config {
     limits: limits(env),
     probeModels: onOff(env, "PROBE_MODELS", "off"),
     permissionMode,
+    pcp: pcp(env),
     workspaceRepo,
     dataDir,
     opencodeBin,
