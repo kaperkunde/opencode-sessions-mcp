@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs"
 import { expect, it } from "vitest"
 
 import { parseItem } from "../core/repos/documents"
+import { pcpEnv } from "../core/services/definition"
 
 /**
  * Run inside a PCP checkout by scripts/check-pcp-definition.sh, never in
@@ -21,6 +22,10 @@ it("PCP reads docs/pcp-service.yaml as a service document", async () => {
   if (doc.kind !== "service") return
   const d = doc.definition
   expect(d.registers).toMatchObject({ kind: "mcp", port: 8080, path: "/mcp" })
+  expect(pcpEnv(d)).toEqual({
+    address: "PCP_MCP_URL",
+    token: "PCP_MCP_TOKEN",
+  })
   expect(d.files).toMatchObject({ volume: "data" })
   expect(d.env.map((e) => e.name)).toContain("GATEWAY_API_KEY")
 })

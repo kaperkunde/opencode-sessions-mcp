@@ -86,7 +86,12 @@ Each checked against opencode 2.7.0 and a fake gateway (`test/live`).
 
 ## Setup
 
-In PCP, launch it as a service from `docs/pcp-service.yaml`. The variables:
+In PCP, launch it as a service from `docs/pcp-service.yaml` (requires PCP
+format 9). If you grant the service access to PCP, PCP supplies both
+`PCP_MCP_URL` and `PCP_MCP_TOKEN`. For a standalone launch, set both
+yourself or leave both unset.
+
+The variables:
 
 | Variable                 | What                                                                                                                     |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------------ |

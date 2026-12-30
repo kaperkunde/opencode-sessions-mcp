@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest"
 import { MORE_GATEWAYS, loadConfig } from "../src/config.ts"
 
 /**
- * docs/pcp-service.yaml is the PCP service definition (pcp_format 6), and
+ * docs/pcp-service.yaml is the PCP service definition, and
  * the Dockerfile builds what it runs. Both are checked against what the
  * code reads and serves, so they do not drift apart.
  */
