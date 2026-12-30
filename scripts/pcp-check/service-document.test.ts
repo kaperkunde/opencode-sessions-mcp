@@ -23,4 +23,6 @@ it("PCP reads docs/pcp-service.yaml as a service document", async () => {
   expect(d.registers).toMatchObject({ kind: "mcp", port: 8080, path: "/mcp" })
   expect(d.files).toMatchObject({ volume: "data" })
   expect(d.env.map((e) => e.name)).toContain("GATEWAY_API_KEY")
+  expect(d.env.find((e) => e.pcp === "address")?.name).toBe("PCP_MCP_URL")
+  expect(d.env.find((e) => e.pcp === "token")?.name).toBe("PCP_MCP_TOKEN")
 })

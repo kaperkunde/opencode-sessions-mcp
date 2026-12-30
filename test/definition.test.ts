@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest"
 import { MORE_GATEWAYS, loadConfig } from "../src/config.ts"
 
 /**
- * docs/pcp-service.yaml is the PCP service definition (pcp_format 6), and
+ * docs/pcp-service.yaml is the PCP service definition (pcp_format 9), and
  * the Dockerfile builds what it runs. Both are checked against what the
  * code reads and serves, so they do not drift apart.
  */
@@ -43,6 +43,21 @@ describe("the PCP service definition", () => {
         expect(config, name).toContain(`"${more[2]!}"`)
       } else expect(config, name).toContain(`"${name}"`)
     }
+  })
+
+  it("leaves PCP's address and token to PCP", () => {
+    const entry = (name: string) =>
+      new RegExp(`^  - name: ${name}\\n((?: {4}.*\\n)+)`, "m").exec(yaml)![1]!
+    for (const [name, use] of [
+      ["PCP_MCP_URL", "address"],
+      ["PCP_MCP_TOKEN", "token"],
+    ] as const) {
+      expect(entry(name)).toContain(`    pcp: ${use}\n`)
+      // PCP refuses a marked variable that is any of these.
+      expect(entry(name)).not.toMatch(/^ {4}(plain|required|value|generated):/m)
+    }
+    // The first format that has the marks.
+    expect(yaml).toMatch(/^pcp_format: 9$/m)
   })
 
   it("never passes opencode a password: opencode makes its own", () => {
