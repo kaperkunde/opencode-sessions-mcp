@@ -106,7 +106,7 @@ In PCP, launch it as a service from `docs/pcp-service.yaml`. The variables:
 | `PROBE_MODELS`           | `on` tries each model with one small tool call at start and lists only those that call it (`DEFAULT_MODEL` always).      |
 | `PERMISSION_MODE`        | `edits` (default: shell, web and outside-the-worktree ask), `ask` (edits and most PCP tools too), `auto` (nothing asks). |
 | `PCP_MCP_URL`            | PCP's streamable HTTP MCP address (https), for PCP's tools in sessions. With `PCP_MCP_TOKEN`, or neither.                |
-| `PCP_MCP_TOKEN`          | The token for it, a secret. Only the proxy sends it.                                                                     |
+| `PCP_MCP_TOKEN`          | The token for it, a secret. Only the proxy sends it. PCP fills in both once you give the service access (below).         |
 | `WORKSPACE_REPO`         | `owner/name`, cloned at start.                                                                                           |
 | `MCP_AUTH_TOKEN`         | PCP makes it. `MCP_ALLOWED_HOSTS` only off loopback.                                                                     |
 
@@ -117,6 +117,14 @@ server `pcp` (no OAuth; its tools offered directly, not through opencode's Code
 Mode), whose address is the egress proxy. The proxy sends MCP's streamable HTTP
 to that one address with the token added, and follows no redirect. opencode
 names the tools `pcp_search`, `pcp_execute_read` and so on.
+
+`docs/pcp-service.yaml` marks the two as PCP's own (`pcp: address` and
+`pcp: token`, document format 9, so PCP 0.8.1 or later). PCP offers the access
+when you launch the service, or later on its page: you choose what it reaches,
+and PCP makes a token for this service alone and fills in both. A service whose
+two variables were filled in by hand needs that access too once it takes this
+definition: PCP no longer passes a typed address on, and with a token but no
+address the service does not start.
 
 Anthropic's models refuse `allOf`, `anyOf` or `oneOf` at the top level of a
 tool's input schema, and PCP's entry tools have an `allOf` there. So the proxy
