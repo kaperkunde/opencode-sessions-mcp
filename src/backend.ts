@@ -446,17 +446,18 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
     return { ...sessionOf(s), launch_id: null }
   }
 
-  async function stateOf(
+  function stateOf(
     session: OcSession,
     wait: Waiting,
     newest: OcMessage | undefined,
-  ): Promise<{ state: State; note: string | null }> {
+    active: boolean,
+  ): { state: State; note: string | null } {
     if (session.time.archived) return { state: "done", note: null }
     if (wait.prompt?.kind === "permission")
       return { state: "needs_permission", note: null }
     if (wait.prompt?.kind === "question")
       return { state: "needs_answer", note: null }
-    if ((await client.activeSessions()).has(session.id))
+    if (active)
       return { state: "working", note: wait.note ?? recentRefusal(session) }
     const problem = newest?.type === "idle" ? gatewayProblem(newest) : null
     if (problem) return { state: "stalled", note: problem }
@@ -580,6 +581,11 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
 
     async status(id, query: StatusQuery): Promise<SessionStatus> {
       return call(async () => {
+        // Asked before the messages are read: opencode writes a turn's end
+        // before the session stops being active, so a session not active
+        // here has its last result in the page. The other way round, a turn
+        // that ends in between reads as over, with no result.
+        const active = (await client.activeSessions()).has(id)
         const [session, wait, page, context] = await Promise.all([
           client.getSession(id),
           waiting(id),
@@ -589,10 +595,11 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
         const read = itemsOf(page.data)
         const recent = read.items
         const messages = read.messages.slice(0, query.messages)
-        const { state, note } = await stateOf(
+        const { state, note } = stateOf(
           session,
           wait,
           query.cursor ? undefined : page.data[0],
+          active,
         )
         let compaction: SessionStatus["compaction"]
         if (query.compaction) {
