@@ -3,7 +3,15 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 import { callSessionTool, sessionTools } from "@kaperkunde/agent-sessions/mcp"
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest"
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest"
 
 import { opencodeBackend } from "../src/backend.ts"
 import { Environments } from "../src/environments.ts"
@@ -99,6 +107,41 @@ describe("models", () => {
     expect(s.info.model).toEqual({ id: "fake/vision", providerID: "gateway" })
     const detail = await call("get_session", { session_id: s.info.id })
     expect(detail.session.model).toBe("fake/vision")
+  })
+})
+
+describe("session_status", () => {
+  it("never says a turn is over without its result, when it ends during the read", async () => {
+    const s = fake.addSession()
+    s.active = true
+    fake.stage(s.info.id, { type: "user", text: "hi" })
+    fake.stage(s.info.id, {
+      type: "assistant",
+      content: [{ type: "text", text: "hello" }],
+    })
+    const read = OpencodeClient.prototype.messages
+    const spy = vi
+      .spyOn(OpencodeClient.prototype, "messages")
+      .mockImplementationOnce(async function (this: OpencodeClient, ...args) {
+        const page = await read.apply(this, args)
+        fake.stage(s.info.id, { type: "idle", outcome: "succeeded" })
+        s.active = false
+        return page
+      })
+    try {
+      const during = await call("session_status", { session_id: s.info.id })
+      expect(during.state).toBe("working")
+      expect(during.recent[0]).toMatchObject({ kind: "assistant" })
+      const after = await call("session_status", { session_id: s.info.id })
+      expect(after.state).toBe("waiting")
+      expect(after.recent[0]).toMatchObject({
+        kind: "result",
+        outcome: "success",
+        text: "hello",
+      })
+    } finally {
+      spy.mockRestore()
+    }
   })
 })
 
