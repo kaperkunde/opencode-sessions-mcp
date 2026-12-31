@@ -1,7 +1,12 @@
 # Builds the image for linux/amd64 and linux/arm64 on GitHub's own runners
 # and pushes it to ghcr.io/kaperkunde/opencode-sessions-mcp: on every push to
-# main as `main`, `latest` (the tag a PCP service definition's `source`
-# follows) and `sha-<commit>`, and on a version tag (v1.2.3) as `1.2.3`.
+# main as `main` and `sha-<commit>`, and on a version tag (v1.2.3) as `1.2.3`.
+#
+# On main, once the image is signed and verified, kk-service-release
+# (@kaperkunde/config) publishes docs/pcp-service.yaml pinned to it as
+# `pcp-service-sha-<commit>`, reads that back without a sign-in, and only
+# then moves `latest` (the tag the definition's `source` follows) and
+# `pcp-service` (the definition: README.md, "Releases").
 #
 # As PCP's own build-images.yml does: the digest (the manifest list's) is
 # signed with cosign, keyless (a Sigstore certificate for this workflow's
@@ -9,16 +14,16 @@
 # signature is in Sigstore's public log), --recursive so each platform's
 # manifest is signed too; GitHub's build provenance is attested for the
 # same digest and pushed beside it. The build keeps `provenance: false`, so
-# the image stays a plain manifest list. The last step checks the
-# signature the way someone pulling it would:
+# the image stays a plain manifest list. The signature is then checked
+# the way someone pulling it would:
 #
 #   cosign verify ghcr.io/kaperkunde/opencode-sessions-mcp@sha256:<digest> \
 #     --certificate-identity-regexp '^https://github\.com/kaperkunde/opencode-sessions-mcp/\.github/workflows/image\.yml@refs/(heads/main|tags/v[0-9]+\.[0-9]+\.[0-9]+)$' \
 #     --certificate-oidc-issuer https://token.actions.githubusercontent.com
 #   gh attestation verify oci://ghcr.io/kaperkunde/opencode-sessions-mcp@sha256:<digest> --repo kaperkunde/opencode-sessions-mcp
 #
-# The digest is printed in the run's summary: that is what a PCP service
-# definition pins. Every action is pinned by commit.
+# The digest is printed in the run's summary. Every action is pinned by
+# commit, the release command by its exact version.
 
 name: image
 
@@ -80,7 +85,6 @@ jobs:
               echo "$IMAGE:${REF_NAME#v}"
             else
               echo "$IMAGE:main"
-              echo "$IMAGE:latest"
             fi
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
@@ -144,3 +148,14 @@ jobs:
             echo
             echo "\`$IMAGE@$DIGEST\`"
           } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: github.ref == 'refs/heads/main'
+        with:
+          node-version-file: .nvmrc
+      - name: Publish the service definition pinned to the image, then move latest
+        if: github.ref == 'refs/heads/main'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          npx --yes --package @kaperkunde/config@1.2.0 \
+            kk-service-release --image "$IMAGE@$DIGEST"

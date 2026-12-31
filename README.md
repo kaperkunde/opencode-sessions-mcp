@@ -86,7 +86,15 @@ Each checked against opencode 2.7.0 and a fake gateway (`test/live`).
 
 ## Setup
 
-In PCP, launch it as a service from `docs/pcp-service.yaml`. The variables:
+In PCP, launch it as a service from its definition, pinned to the newest
+released image:
+
+```bash
+docker run --rm --pull always ghcr.io/kaperkunde/opencode-sessions-mcp:pcp-service
+```
+
+(`docs/pcp-service.yaml` is its source; the image that file names is an older
+one.) The variables:
 
 | Variable                 | What                                                                                                                     |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
@@ -321,5 +329,21 @@ new `/openapi.json` for the routes in `src/opencode/client.ts`.
 ## Releases
 
 Every push to `main` publishes `ghcr.io/kaperkunde/opencode-sessions-mcp`
-(`main`, `latest`, `sha-<commit>`), a `v1.2.3` tag publishes `1.2.3`; signed
-with cosign and attested. The PCP definition pins the digest the run prints.
+(`main`, `sha-<commit>`), a `v1.2.3` tag publishes `1.2.3`; signed with cosign
+and attested.
+
+On `main`, once the signature is verified, `kk-service-release` (from
+`@kaperkunde/config`) publishes `docs/pcp-service.yaml` with `image` set to the
+new digest, as a small image that prints it. Only when that reads back right
+without a sign-in do `latest` and `pcp-service` move; if the step fails before
+that, both still name the previous release. To read the definition:
+
+```bash
+# the newest release
+docker run --rm --pull always ghcr.io/kaperkunde/opencode-sessions-mcp:pcp-service
+# the release of one commit on main
+docker run --rm ghcr.io/kaperkunde/opencode-sessions-mcp:pcp-service-sha-<commit>
+```
+
+The image it names is the signed one: `.github/workflows/image.yml` has the
+commands that check it.
