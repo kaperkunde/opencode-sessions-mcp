@@ -222,6 +222,20 @@ describe.skipIf(!HAVE)("against opencode itself", () => {
     expect(sent.every((r) => r.authorization === `Bearer ${KEY}`)).toBe(true)
   })
 
+  it("hands the longest message on whole", async () => {
+    const id = await newSession("live long")
+    const { limits } = await call("provider_info")
+    // Three bytes a character: the most the limit lets through.
+    const message = `${"€".repeat(limits.message_chars - 4)} end`
+    await call("send_message", { session_id: id, message })
+    expect((await settled(id)).recent[0]).toMatchObject({ outcome: "success" })
+    expect(
+      gateway
+        .completions()
+        .some((r) => JSON.stringify(r.body).includes(message)),
+    ).toBe(true)
+  })
+
   it("asks a permission, runs the tool once allowed, and the shell sees no secret", async () => {
     const id = await newSession("live permission")
     await call("send_message", {

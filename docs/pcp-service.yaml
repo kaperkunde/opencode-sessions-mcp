@@ -2,7 +2,7 @@ pcp_format: 9
 version: 1
 name: Self-hosted agent sessions (opencode)
 description: "Coding agent sessions you host yourself, on opencode, with the models of any OpenAI-compatible gateway (ORQ, Featherless, LiteLLM, OpenRouter, or your own Ollama or vLLM), one or a second beside it: list them, see what one does, ask it a side question (as /btw), send it a message or steer it mid-turn, interrupt it, move its running work to the background, compact it, answer its permission prompts and questions, archive or rename it, start one on a GitHub repository (its own worktree and setup script), list the models with their prices and pick one per session or message, see the tokens used, what they cost and a gateway budget. As an MCP server with 21 tools: 9 read, 11 write, 1 destructive. Once you give it access to PCP, sessions use PCP's tools. The gateway keys and its PCP token stay in the service, never seen by the agent's shell."
-# The image main published at 7c8dc87 (signed with cosign, attested); change it with each release.
+# The image main published at 7c8dc87 (signed with cosign, attested). Each release publishes a copy that pins its own image instead (README.md, "Releases").
 image: ghcr.io/kaperkunde/opencode-sessions-mcp@sha256:1669d38c1cd9d3854a031df633ced9843434bebf0550e64d14b7efae20a9854c
 source: ghcr.io/kaperkunde/opencode-sessions-mcp:latest
 ports:
