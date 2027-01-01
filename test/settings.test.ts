@@ -280,6 +280,28 @@ describe("opencode's settings", () => {
   })
 })
 
+describe("opencode's settings for the sessions' own tools", () => {
+  it("names the proxy as the session server, and asks in ask mode only", () => {
+    const url = "http://127.0.0.1:4000/session/mcp"
+    const { mcp } = opencodeSettings({
+      providers: [],
+      defaultModel: { providerID: "gateway", id: "m" },
+      models: [],
+      permissionMode: "edits",
+      sessionToolsUrl: url,
+    })
+    expect(mcp).toEqual({
+      servers: {
+        session: { type: "remote", url, oauth: false, codemode: false },
+      },
+    })
+    const asks = (["ask", "edits", "auto"] as const).filter((mode) =>
+      permissionRules(mode).some((r) => r.action.startsWith("session_")),
+    )
+    expect(asks).toEqual(["ask"])
+  })
+})
+
 describe("opencode's settings for PCP", () => {
   const input = {
     providers: [],

@@ -103,7 +103,7 @@ function plain(res: ServerResponse, status: number, text: string) {
  * header is checked against the allow-list but never parsed into a URL.
  * `path` is the request target, already checked to start with "/".
  */
-function toWebRequest(req: IncomingMessage, path: string): Request {
+export function toWebRequest(req: IncomingMessage, path: string): Request {
   const headers = new Headers()
   for (const [name, value] of Object.entries(req.headers)) {
     if (typeof value === "string") headers.set(name, value)
@@ -134,7 +134,7 @@ function capped(req: IncomingMessage, max: number): ReadableStream {
   )
 }
 
-async function sendWebResponse(res: ServerResponse, response: Response) {
+export async function sendWebResponse(res: ServerResponse, response: Response) {
   // The client left while the answer was made: nothing will close what is
   // behind a stream unless it is cancelled here.
   if (res.destroyed) {

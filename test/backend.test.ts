@@ -261,7 +261,7 @@ describe("provider_info", () => {
       provider: "self_hosted",
       version: "0.1.0",
       harness: { name: "opencode", version: "2.7.0" },
-      limits: { extra_repos: 0, task_chars: 64_000, message_chars: 64_000 },
+      limits: { extra_repos: 10, task_chars: 64_000, message_chars: 64_000 },
     })
   })
 })

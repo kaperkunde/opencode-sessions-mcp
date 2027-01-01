@@ -203,6 +203,7 @@ export async function startFakeOpencode(
       if (rest.length === 0 && method === "PATCH") {
         const b = await body(req)
         if (typeof b.title === "string") s.info.title = b.title
+        if (b.metadata) s.info.metadata = b.metadata as OcSession["metadata"]
         if (b.archived === true) s.info.time.archived = tick()
         if (b.archived === false) delete s.info.time.archived
         return send(res, 204)

@@ -8,7 +8,8 @@
  *
  * It holds no secret: each provider's address is the egress proxy on
  * 127.0.0.1 and its key a placeholder (proxy.ts adds the real one), and the
- * `pcp` MCP server's address is the proxy too (it adds the token). The
+ * `pcp` MCP server's address is the proxy too (it adds the token), as is the
+ * `session` one's, which this server answers itself (session-tools.ts). The
  * models are the catalogue's (catalogue.ts), with their prices, so that
  * opencode counts each session's cost; opencode discovers none itself.
  */
@@ -29,6 +30,8 @@ export type SettingsInput = {
   permissionMode: PermissionMode
   /** PCP's address on the proxy, when PCP is configured. */
   pcpUrl?: string
+  /** The address of the sessions' own tools (session-tools.ts). */
+  sessionToolsUrl?: string
 }
 
 type Rule = {
@@ -42,6 +45,8 @@ type Rule = {
  * their permission actions, `<server>_<tool>` (`pcp_execute_read`).
  */
 export const PCP_SERVER = "pcp"
+/** The sessions' own tools, as `session_add_repository`. */
+export const SESSION_SERVER = "session"
 /** PCP's tools that only read: not asked about in `ask` mode. */
 const PCP_READ_TOOLS = ["search", "execute_read", "run_read"]
 
@@ -70,6 +75,12 @@ export function permissionRules(mode: PermissionMode): Rule[] {
         resource: "*",
         effect: "allow",
       })
+    // It runs the environment's setup script.
+    rules.push({
+      action: `${SESSION_SERVER}_add_repository`,
+      resource: "*",
+      effect: "ask",
+    })
   }
   // A side question (/btw) gets a `handoff` tool that writes into the main
   // conversation once its user approves; side questions here only answer.
@@ -111,6 +122,22 @@ export function opencodeSettings(
       models,
     }
   }
+  const servers: Record<string, unknown> = {}
+  for (const [name, url] of [
+    // The proxy adds the token: no header, no sign-in here.
+    [PCP_SERVER, input.pcpUrl],
+    [SESSION_SERVER, input.sessionToolsUrl],
+  ] as const)
+    if (url)
+      servers[name] = {
+        type: "remote",
+        url,
+        oauth: false,
+        // Each tool its own tool, so that the rules above and a
+        // permission prompt's input are that call's; by default
+        // opencode wraps MCP tools in one that runs code.
+        codemode: false,
+      }
   return {
     $schema: "https://opencode.ai/config.json",
     update: "disable",
@@ -118,24 +145,7 @@ export function opencodeSettings(
     model: `${input.defaultModel.providerID}/${input.defaultModel.id}`,
     providers,
     permissions: permissionRules(input.permissionMode),
-    ...(input.pcpUrl
-      ? {
-          mcp: {
-            servers: {
-              [PCP_SERVER]: {
-                type: "remote",
-                // The proxy adds the token: no header, no sign-in here.
-                url: input.pcpUrl,
-                oauth: false,
-                // Each tool its own tool, so that the rules above and a
-                // permission prompt's input are that call's; by default
-                // opencode wraps MCP tools in one that runs code.
-                codemode: false,
-              },
-            },
-          },
-        }
-      : {}),
+    ...(Object.keys(servers).length ? { mcp: { servers } } : {}),
     // Only the gateways: no other provider opencode would find on its own
     // (its free models, a cloud's credential chain).
     policies: [
