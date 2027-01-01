@@ -60,6 +60,8 @@ export type FakeOpencode = {
   /** Every prompt and command a session was sent. */
   sent: { sessionId: string; route: string; body: Record<string, unknown> }[]
   shell: string[]
+  /** Worktrees taken away, by directory. */
+  removed: string[]
   addSession(fields?: Partial<OcSession>): FakeSession
   /** Adds a message to a session, as the session would. */
   stage(id: string, fields: Partial<OcMessage> & { type: string }): OcMessage
@@ -83,6 +85,7 @@ export async function startFakeOpencode(
   const replies: FakeOpencode["replies"] = []
   const sent: FakeOpencode["sent"] = []
   const shell: string[] = []
+  const removed: string[] = []
   let clock = Date.UTC(2026, 0, 1)
   let counter = 0
   const tick = () => (clock += 1000)
@@ -172,8 +175,12 @@ export async function startFakeOpencode(
           )
           .map((s) => s.info)
           .sort((a, b) => b.time.updated - a.time.updated)
-          .slice(0, limit)
-        return send(res, 200, { data: list, cursor: {} })
+        const from = Number(url.searchParams.get("cursor") ?? 0)
+        const next = from + limit < list.length ? String(from + limit) : null
+        return send(res, 200, {
+          data: list.slice(from, from + limit),
+          cursor: { next },
+        })
       }
       if (parts.length === 2 && method === "POST") {
         const b = await body(req)
@@ -206,6 +213,14 @@ export async function startFakeOpencode(
         if (b.metadata) s.info.metadata = b.metadata as OcSession["metadata"]
         if (b.archived === true) s.info.time.archived = tick()
         if (b.archived === false) delete s.info.time.archived
+        return send(res, 204)
+      }
+      if (rest.length === 0 && method === "DELETE") {
+        // Its subagents and side threads go too, a fork does not.
+        for (const [id, other] of sessions)
+          if (other.info.parentID === s.info.id || other.side === s.info.id)
+            sessions.delete(id)
+        sessions.delete(s.info.id)
         return send(res, 204)
       }
       if (rest[0] === "prompt" && method === "POST") {
@@ -420,6 +435,10 @@ export async function startFakeOpencode(
         name: b.name,
       })
     }
+    if (url.pathname === "/api/worktree" && method === "DELETE") {
+      removed.push(String((await body(req)).directory))
+      return send(res, 204)
+    }
     if (url.pathname === "/api/shell" && method === "POST") {
       const b = await body(req)
       shell.push(String(b.command))
@@ -455,6 +474,7 @@ export async function startFakeOpencode(
     replies,
     sent,
     shell,
+    removed,
     addSession,
     stage: (id, fields) => message(sessions.get(id)!, fields),
     close: () =>

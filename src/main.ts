@@ -159,6 +159,7 @@ const backend = opencodeBackend({
   workspaces,
   environments,
   repositories,
+  logger,
   version: SERVER_VERSION,
   opencodeVersion: await client.version().catch(() => null),
   gateway: proxy.states,

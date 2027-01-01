@@ -34,13 +34,15 @@ import {
 
 import type { Environments } from "./environments.ts"
 import { call } from "./opencode/call.ts"
-import type {
-  OcForm,
-  OcMessage,
-  OcPermission,
-  OcModelRef,
-  OcSession,
-  OpencodeClient,
+import type { Logger } from "./log.ts"
+import {
+  OpencodeError,
+  type OcForm,
+  type OcMessage,
+  type OcPermission,
+  type OcModelRef,
+  type OcSession,
+  type OpencodeClient,
 } from "./opencode/client.ts"
 import { ModelIds } from "./models.ts"
 import {
@@ -76,7 +78,10 @@ import type { Workspaces } from "./workspaces.ts"
  * - a permission prompt is `…/permission/:id/reply` (`once` or `reject`,
  *   never `always`: standing rules are the owner's, in config), a question
  *   is the `question` tool's form (`…/form/:id/reply`, or cancelled);
- * - archive and rename are `PATCH /api/session/:id`.
+ * - archive and rename are `PATCH /api/session/:id`;
+ * - delete is `DELETE /api/session/:id`, which takes its side threads along,
+ *   and then what this service made for it: its worktrees, their branches
+ *   and its folder (repositories.ts, cleanUp).
  */
 
 export const SESSION_ID = /^ses_[A-Za-z0-9]{8,80}$/
@@ -96,6 +101,7 @@ export type BackendOptions = {
   environments: Environments
   /** The one the sessions' own tools use too; made here without it. */
   repositories?: Repositories
+  logger?: Logger
   now?: () => number
   sleep?: (ms: number) => Promise<void>
   /** How long compact_session waits to see the compaction done. */
@@ -797,6 +803,41 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
       },
     },
 
+    deletion: {
+      async delete(id) {
+        return repositories.alone(id, () =>
+          call(async () => {
+            let session: OcSession
+            try {
+              session = await client.getSession(id)
+              const [active, wait] = await Promise.all([
+                client.activeSessions(),
+                waiting(id),
+              ])
+              if (active.has(id) || wait.prompt)
+                return { deleted: false, reason: "running" }
+              await client.deleteSession(id)
+            } catch (error) {
+              if (
+                error instanceof OpencodeError &&
+                error.tag === "SessionNotFoundError"
+              )
+                return { deleted: true, already: true }
+              throw error
+            }
+            // The session is gone whatever comes of its files.
+            const left = await repositories.cleanUp(session).catch(() => null)
+            if (left === null || left.length > 0)
+              options.logger?.warn("workspace_left", {
+                session: id,
+                directories: left?.join(" ") ?? "unknown",
+              })
+            return { deleted: true, already: false }
+          }),
+        )
+      },
+    },
+
     titles: {
       async set(id, title) {
         await call(() => client.updateSession(id, { title }))
@@ -995,13 +1036,15 @@ export const NOTES: SessionBackend["notes"] = {
     "Self-hosted: the repository is cloned into the service's workspace volume and the session works in a git worktree of its own, on a branch ocs/<name>; an environment's setup script runs there first. Started without a repository, it works in an empty folder and adds the repositories it turns out to need itself: no need to ask which. It has no connectors.",
   send_message:
     "priority next steers: the message reaches the agent before its next model call; later queues it after the current work.",
+  delete_session:
+    "Its side threads, git worktrees, ocs/ branches and folder go too, with every change in them that was not pushed; what a fork of it still works in stays.",
   compact_session: "opencode's compaction takes no instructions.",
   ask_session:
     "The side thread forks the session's context; it may read files but never writes to the main conversation.",
   answer_permission:
     "An allow runs the tool once; standing rules are the service's PERMISSION_MODE.",
   token_usage:
-    "Tokens are counted by opencode; cost in USD where the model's price is known (from its gateway, or the service's PRICES), budget from the gateway's rate-limit headers.",
+    "Tokens are counted by opencode, over the sessions it still has: a deleted one no longer counts; cost in USD where the model's price is known (from its gateway, or the service's PRICES), budget from the gateway's rate-limit headers.",
 }
 
 /** A worktree name of our own: the time and a few random letters. */

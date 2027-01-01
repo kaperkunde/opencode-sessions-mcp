@@ -79,6 +79,7 @@ function setupProblem(error: unknown, script: string) {
 
 const CLONE_TIMEOUT_MS = 10 * 60_000
 const CHECK_TIMEOUT_MS = 60_000
+const REMOVE_TIMEOUT_MS = 60_000
 
 export class Workspaces {
   readonly #client: OpencodeClient
@@ -180,6 +181,66 @@ export class Workspaces {
       "Making the session's folder",
     )
     return folder
+  }
+
+  /** The session's own folder that `directory` is, or is right inside of. */
+  sessionFolderOf(directory: string): string | null {
+    const root = this.folderOf("")
+    if (!directory.startsWith(root)) return null
+    const name = directory.slice(root.length).split("/")[0]!
+    return /^[A-Za-z0-9_-]+$/.test(name) ? this.folderOf(name) : null
+  }
+
+  /** Removes a folder of a session's own, with all that is in it. */
+  async removeFolder(folder: string): Promise<void> {
+    if (this.sessionFolderOf(folder) !== folder)
+      throw new Refusal("That is not a session's folder.")
+    await this.#sh(
+      `rm -rf -- ${quote(folder)}`,
+      this.#root,
+      REMOVE_TIMEOUT_MS,
+      "Removing the session's folder",
+    )
+  }
+
+  /**
+   * Takes back what `prepare` made: the worktree, changed files and all, and
+   * its branch. The clone stays, as other sessions have worktrees of it.
+   */
+  async removeWorktree(made: {
+    repo: string
+    directory: string
+    workBranch: string
+  }): Promise<void> {
+    if (!GITHUB_REPO.test(made.repo)) throw new Refusal("repo is owner/name.")
+    const checkout = `${this.#root}/repos/${made.repo}`
+    await this.#client
+      .deleteWorktree({
+        projectID: await this.#client.projectOf(checkout),
+        directory: made.directory,
+        force: true,
+      })
+      .catch((error: unknown) => {
+        // The agent may have removed it: then only git's record is left.
+        if (
+          !(error instanceof OpencodeError) ||
+          !error.message.startsWith("Worktree directory unavailable")
+        )
+          throw error
+      })
+    if (!made.workBranch.startsWith("ocs/")) return
+    const branch = quote(made.workBranch)
+    await this.#sh(
+      [
+        "git worktree prune",
+        `if git show-ref --verify --quiet refs/heads/${branch}; then`,
+        `  git branch --quiet -D -- ${branch};`,
+        "fi",
+      ].join("\n"),
+      checkout,
+      CHECK_TIMEOUT_MS,
+      "Removing the session's branch",
+    )
   }
 
   /** The branch a repository's owner made its default. */

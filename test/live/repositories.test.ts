@@ -4,6 +4,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  rmSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -361,6 +362,70 @@ describe.skipIf(!existsSync(BIN))("a session's own repositories", () => {
       await use(child.data.id, "session_add_repository", { repo: "acme/one" }),
     ).toContain("is ready in")
     expect((await details(id)).repos).toEqual(["acme/one"])
+  }, 90_000)
+
+  it("deletes a session with its worktrees and branches, and nothing of another", async () => {
+    const { id } = await start({ repo: "acme/one", extra_repos: ["acme/two"] })
+    const bare = await start()
+    const inBare = folderIn(
+      await use(bare.id, "session_add_repository", { repo: "acme/one" }),
+    )
+    const session = await client.getSession(id)
+    const one = session.location!.directory
+    const clone = join(root, "repos", "acme", "one")
+    const branches = () => git(clone, "branch", "--list", "ocs/*")
+    const branch = git(one, "branch", "--show-current")
+    const bareBranch = git(inBare, "branch", "--show-current")
+    writeFileSync(join(one, "unsaved.txt"), "x")
+    const side = await client.side(id, "a side question")
+    const fork = await client.request<{ data: { id: string } }>(
+      "POST",
+      `/api/session/${id}/fork`,
+      { body: {} },
+    )
+    const remove = (session_id: string) =>
+      call("delete_session", { session_id })
+    const done = { deleted: true, already: false }
+
+    expect(await remove(id)).toEqual(done)
+    expect(await remove(id)).toEqual({ deleted: true, already: true })
+    const all = await call("list_sessions", {
+      include_archived: true,
+      limit: 100,
+    })
+    const listed = all.sessions.map((s: { id: string }) => s.id)
+    expect(listed).not.toContain(id)
+    expect(listed).toContain(fork.data.id)
+    await expect(client.getSession(side.id)).rejects.toThrow("not found")
+    // The fork works in the same directory.
+    expect(existsSync(join(one, "unsaved.txt"))).toBe(true)
+
+    await call("archive_session", { session_id: fork.data.id })
+    expect(await remove(fork.data.id)).toEqual(done)
+    expect(existsSync(one)).toBe(false)
+    expect(existsSync(join(root, "sessions", id))).toBe(false)
+    expect(branches()).not.toContain(branch)
+
+    expect(existsSync(join(inBare, "code.txt"))).toBe(true)
+    expect(branches()).toContain(bareBranch)
+    // The agent removed the worktree itself: its branch still goes.
+    rmSync(inBare, { recursive: true })
+    expect(await remove(bare.id)).toEqual(done)
+    expect(existsSync(join(inBare, ".."))).toBe(false)
+    expect(branches()).not.toContain(bareBranch)
+    expect(existsSync(join(clone, ".git"))).toBe(true)
+  }, 90_000)
+
+  it("does not delete a session at work until it is interrupted", async () => {
+    const { id } = await start()
+    await call("send_message", { session_id: id, message: "[[slow:20000]]" })
+    while (!(await client.activeSessions()).has(id))
+      await new Promise((r) => setTimeout(r, 100))
+    const remove = () => call("delete_session", { session_id: id })
+    expect(await remove()).toEqual({ deleted: false, reason: "running" })
+    await call("interrupt_session", { session_id: id })
+    await settled(id)
+    expect(await remove()).toEqual({ deleted: true, already: false })
   }, 90_000)
 
   it("sets a repository up as it was last, unless told otherwise", async () => {

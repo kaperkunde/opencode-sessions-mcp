@@ -37,7 +37,7 @@ PCP ──MCP──▶ :8080 this server (uid 10001)
 
 ## Tools
 
-25 tools: 9 read, 13 write, 3 destructive. 21 are the package's (named as every
+26 tools: 9 read, 13 write, 4 destructive. 22 are the package's (named as every
 provider's), 4 this service's own, which change its models (below). Where opencode differs, the tool's description says so
 (the backend's `notes`).
 
@@ -52,6 +52,7 @@ provider's), 4 this service's own, which change its models (below). Where openco
 | `start_session` (with `model`), `create_environment`                                 | Write       |
 | `archive_session`, `unarchive_session`, `rename_session`                             | Write       |
 | `run_command` (`/compact`, `/model <id>`, opencode's own commands)                   | Destructive |
+| `delete_session`                                                                     | Destructive |
 | `add_model`, `set_default_model` (this service's own)                                | Write       |
 | `remove_model`, `reset_models` (this service's own)                                  | Destructive |
 
@@ -82,6 +83,7 @@ Each checked against opencode 2.7.0 and a fake gateway (`test/live`).
 | context use                    | `session_status.context` from `GET /api/experimental/session/:id/context/usage` (null if that fails)                                                                                                                                                                                | native      |
 | plan usage (`plan_usage`)      | opencode's usage limits cover its own Console only; a gateway's budget shows in its `X-RateLimit-*` headers, which the proxy keeps                                                                                                                                                  | unsupported |
 | archive, rename                | `PATCH /api/session/:id`                                                                                                                                                                                                                                                            | native      |
+| delete                         | `DELETE /api/session/:id` (its subagents and side threads go too), then `DELETE /api/worktree`, its branch and its folder                                                                                                                                                           | native      |
 | several sessions               | one opencode, many sessions at once                                                                                                                                                                                                                                                 | native      |
 | start, workspaces              | clone (git, once per repository) → `POST /api/worktree` (runs the project's setup script) → a branch `ocs/<name>` → `POST /api/session` in it → the task                                                                                                                            | emulated    |
 | environments                   | workspace templates kept by this server: a setup script and a toolchain check; network is the container's                                                                                                                                                                           | emulated    |
@@ -152,8 +154,16 @@ answer tells it to read their instructions, which opencode does not load there.
 The session is the one opencode names in the call, never an argument; a
 subagent adds to its main session, and a side question cannot. `get_session`
 and `list_sessions` show what was added. In `ask` mode `session_add_repository`
-asks first. Nothing here deletes a session (archiving can be undone), so its
-folder and worktrees stay, as a start's worktree does.
+asks first.
+
+Archiving can be undone, so it leaves a session's files. `delete_session`
+removes them with the session: its worktrees, changes that were not pushed
+included, their `ocs/<name>` branches and its folder. The clone stays, for the
+other sessions on that repository, and so does what a fork of the session still
+works in, until the fork is deleted. One that is still working, or waits on a
+permission or an answer, is not deleted: interrupt it first. If a file cannot be
+removed, the session is gone all the same and the log says `workspace_left`.
+opencode no longer counts a deleted session in `token_usage` over all.
 
 ### PCP's tools in sessions
 

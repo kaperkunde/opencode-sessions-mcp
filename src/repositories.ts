@@ -60,6 +60,8 @@ const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
 
 /** How many sessions back a repository's last environment is looked for. */
 const LOOK_BACK = 100
+/** How many sessions are read at a time when all of them are. */
+const PAGE = 100
 
 export class Repositories {
   readonly #client: OpencodeClient
@@ -131,22 +133,85 @@ export class Repositories {
     return fallback
   }
 
+  /** Runs `what` while nothing is added to the session. */
+  async alone<T>(id: string, what: () => Promise<T>): Promise<T> {
+    const before = this.#queues.get(id) ?? Promise.resolve()
+    const run = before.catch(() => undefined).then(what)
+    this.#queues.set(id, run)
+    try {
+      return await run
+    } finally {
+      if (this.#queues.get(id) === run) this.#queues.delete(id)
+    }
+  }
+
+  /**
+   * Removes the workspace of a session that opencode no longer has: its
+   * worktrees with their branches, and its folder. What another session
+   * works in too (a fork keeps its session's directory) stays until that
+   * one goes. Answers the directories that could not be removed.
+   */
+  async cleanUp(gone: OcSession): Promise<string[]> {
+    const meta = ours(gone)
+    const at = gone.location?.directory
+    const worktrees = [
+      ...(meta.repo && meta.work_branch && at
+        ? [{ repo: meta.repo, directory: at, workBranch: meta.work_branch }]
+        : []),
+      ...(meta.added ?? []).map((a) => ({
+        repo: a.repo,
+        directory: a.directory,
+        workBranch: a.work_branch,
+      })),
+    ]
+    const folders = new Set(
+      [at, ...worktrees.map((w) => w.directory)]
+        .map((d) => d && this.#workspaces.sessionFolderOf(d))
+        .filter((d) => typeof d === "string"),
+    )
+    if (worktrees.length === 0 && folders.size === 0) return []
+    const used = await this.#directories()
+    const free = (directory: string) =>
+      !used.some(
+        (u) =>
+          u === directory ||
+          u.startsWith(`${directory}/`) ||
+          directory.startsWith(`${u}/`),
+      )
+    const left: string[] = []
+    const remove = async (directory: string, how: () => Promise<void>) => {
+      if (free(directory)) await how().catch(() => left.push(directory))
+    }
+    for (const w of worktrees)
+      await remove(w.directory, () => this.#workspaces.removeWorktree(w))
+    for (const folder of folders)
+      await remove(folder, () => this.#workspaces.removeFolder(folder))
+    return left
+  }
+
+  /** Every directory a session works in, archived ones included. */
+  async #directories(): Promise<string[]> {
+    const out: string[] = []
+    let cursor: string | undefined
+    do {
+      const page = await this.#client.listSessions({ limit: PAGE, cursor })
+      for (const session of page.data) {
+        if (session.location) out.push(session.location.directory)
+        for (const added of ours(session).added ?? []) out.push(added.directory)
+      }
+      cursor =
+        page.data.length === PAGE ? (page.cursor.next ?? undefined) : undefined
+    } while (cursor)
+    return out
+  }
+
   /** Adds a repository to the session (or the subagent's session) `id`. */
   async add(
     id: string,
     asked: { repo: string; branch?: string; environmentId?: string },
   ): Promise<Added> {
     const main = await call(() => this.#mainOf(id))
-    const before = this.#queues.get(main.id) ?? Promise.resolve()
-    const run = before
-      .catch(() => undefined)
-      .then(() => call(() => this.#add(main.id, id, asked)))
-    this.#queues.set(main.id, run)
-    try {
-      return await run
-    } finally {
-      if (this.#queues.get(main.id) === run) this.#queues.delete(main.id)
-    }
+    return this.alone(main.id, () => call(() => this.#add(main.id, id, asked)))
   }
 
   async #add(
