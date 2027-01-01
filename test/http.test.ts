@@ -84,9 +84,14 @@ describe("the HTTP server", () => {
     ).toBe(401)
     const { result } = await rpc("tools/list")
     const names = result.tools.map((t: { name: string }) => t.name)
-    expect(names).toHaveLength(21)
+    expect(names).toHaveLength(22)
     expect(names).toEqual(
-      expect.arrayContaining(["provider_info", "list_models", "token_usage"]),
+      expect.arrayContaining([
+        "provider_info",
+        "delete_session",
+        "list_models",
+        "token_usage",
+      ]),
     )
     const notes = result.tools.find(
       (t: { name: string }) => t.name === "compact_session",

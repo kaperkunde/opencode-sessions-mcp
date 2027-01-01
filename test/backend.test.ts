@@ -15,6 +15,7 @@ import {
 
 import { opencodeBackend } from "../src/backend.ts"
 import { Environments } from "../src/environments.ts"
+import { createLogger } from "../src/log.ts"
 import { OpencodeClient } from "../src/opencode/client.ts"
 import { budgetOf, type GatewayState } from "../src/opencode/proxy.ts"
 import { ModelIds } from "../src/models.ts"
@@ -36,6 +37,8 @@ afterAll(async () => {
 beforeEach(() => {
   fake.sessions.clear()
   fake.sent.length = 0
+  fake.shell.length = 0
+  fake.removed.length = 0
   gateway = {
     lastStatus: null,
     lastAt: null,
@@ -403,5 +406,99 @@ describe("background_work", () => {
       { sessionId: s.info.id, route: "background", body: {} },
     ])
     expect(s.active).toBe(true)
+  })
+})
+
+describe("delete_session", () => {
+  const folder = "/data/workspaces/sessions/ocs-a"
+  const added = {
+    repo: "acme/two",
+    branch: "main",
+    work_branch: "ocs/two",
+    environment_id: "default",
+    directory: `${folder}/two`,
+  }
+  const started = {
+    location: { directory: "/wt/one" },
+    metadata: {
+      ocs: { repo: "acme/one", branch: "main", work_branch: "ocs/one" },
+    },
+  }
+  const remove = (s: { info: { id: string } }) =>
+    call("delete_session", { session_id: s.info.id })
+  const gone = { deleted: true, already: false }
+
+  it("removes its side threads, worktree and branch, and keeps the clone", async () => {
+    const s = fake.addSession(started)
+    fake.addSession({ location: { directory: "/wt/one-more" } })
+    await call("ask_session", { session_id: s.info.id, question: "well?" })
+    expect(fake.sessions.size).toBe(3)
+    expect(await remove(s)).toEqual(gone)
+    expect(fake.sessions.size).toBe(1)
+    expect(fake.removed).toEqual(["/wt/one"])
+    expect(fake.shell).toHaveLength(1)
+    expect(fake.shell[0]).toContain("git branch --quiet -D -- 'ocs/one'")
+    expect(await remove(s)).toEqual({ deleted: true, already: true })
+  })
+
+  it("removes the folder of one without a repository, and what it added", async () => {
+    const s = fake.addSession({
+      location: { directory: folder },
+      metadata: { ocs: { added: [added] } },
+    })
+    expect(await remove(s)).toEqual(gone)
+    expect(fake.removed).toEqual([added.directory])
+    expect(fake.shell.at(-1)).toBe(`rm -rf -- '${folder}'`)
+  })
+
+  it("keeps what another session works in, archived or past the first page, until that goes", async () => {
+    const fields = {
+      location: { directory: folder },
+      metadata: { ocs: { added: [added] } },
+    }
+    const fork = fake.addSession(fields)
+    fork.info.time.archived = 1
+    for (let i = 0; i < 120; i++) fake.addSession()
+    const s = fake.addSession(fields)
+    expect(await remove(s)).toEqual(gone)
+    expect([...fake.removed, ...fake.shell]).toEqual([])
+    expect(await remove(fork)).toEqual(gone)
+    expect(fake.removed).toEqual([added.directory])
+  })
+
+  it("removes no directory this service did not make", async () => {
+    for (const directory of [
+      "/data/workspaces/repos/acme/one",
+      "/data/workspaces/sessions/..",
+      "/data/workspaces/sessions/",
+    ])
+      expect(
+        await remove(fake.addSession({ location: { directory } })),
+      ).toEqual(gone)
+    expect([...fake.removed, ...fake.shell]).toEqual([])
+  })
+
+  it("leaves one that waits on a permission", async () => {
+    const s = fake.addSession(started)
+    s.permissions.push({
+      id: "per_1",
+      sessionID: s.info.id,
+      action: "shell",
+      resources: [],
+    })
+    expect(await remove(s)).toEqual({ deleted: false, reason: "running" })
+    expect(fake.sessions.has(s.info.id)).toBe(true)
+    expect(fake.removed).toEqual([])
+  })
+
+  it("says deleted, and logs it, when files could not be removed", async () => {
+    const lines: string[] = []
+    extra = { logger: createLogger((line) => lines.push(line)) }
+    const spy = vi
+      .spyOn(OpencodeClient.prototype, "deleteWorktree")
+      .mockRejectedValueOnce(new Error("no"))
+    expect(await remove(fake.addSession(started))).toEqual(gone)
+    spy.mockRestore()
+    expect(lines.join()).toContain("workspace_left")
   })
 })

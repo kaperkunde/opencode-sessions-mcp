@@ -192,7 +192,7 @@ describeBackend("opencode (fake server)", harness)
 
 // As describeProfile does, but for what this backend has before its entry in
 // PROVIDERS says so: then this is describeProfile("self_hosted", …) again.
-const AHEAD: Capability[] = ["optional_repo"]
+const AHEAD: Capability[] = ["optional_repo", "delete"]
 it("has the capabilities its entry in PROVIDERS says, and those it is ahead by", () => {
   const profile = PROVIDERS.find((p) => p.kind === "self_hosted")!
   const expected = new Set([...profile.capabilities, ...AHEAD])

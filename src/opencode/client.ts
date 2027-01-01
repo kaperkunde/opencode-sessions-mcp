@@ -283,6 +283,11 @@ export class OpencodeClient {
     })
   }
 
+  /** For good, with its subagents' sessions and side threads; not its forks. */
+  deleteSession(id: string): Promise<void> {
+    return this.request("DELETE", `/api/session/${encodeURIComponent(id)}`)
+  }
+
   async activeSessions(): Promise<Set<string>> {
     const { data } = await this.request<{ data: Record<string, unknown> }>(
       "GET",
@@ -542,6 +547,15 @@ export class OpencodeClient {
     directory?: string
   }): Promise<{ directory: string }> {
     return this.request("POST", "/api/worktree", { body, timeoutMs: 600_000 })
+  }
+
+  /** Removes a worktree with whatever is in it; its branch stays. */
+  deleteWorktree(body: {
+    projectID: string
+    directory: string
+    force: boolean
+  }): Promise<void> {
+    return this.request("DELETE", "/api/worktree", { body, timeoutMs: 60_000 })
   }
 
   async runShell(
