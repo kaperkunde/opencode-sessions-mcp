@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process"
 import { existsSync } from "node:fs"
 import { chmod, chown, mkdir, writeFile, rename } from "node:fs/promises"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { createInterface } from "node:readline"
 
 import type { Logger } from "../log.ts"
@@ -96,7 +96,6 @@ export async function prepare(options: {
   await mkdir(dirs.state, { recursive: true, mode: 0o700 })
   // Where PCP's put_file and get_file copy files (the definition's `files`).
   await mkdir(join(dirs.workspaces, "files"), { recursive: true, mode: 0o750 })
-  const text = `${JSON.stringify(options.settings, null, 2)}\n`
   const env: Record<string, string> = {}
   for (const name of PASSTHROUGH) {
     const value = options.env[name]
@@ -123,12 +122,13 @@ export async function prepare(options: {
       recursive: true,
       mode: 0o755,
     })
-    await atomicWrite(SYSTEM_CONFIG, text, 0o644)
+    // This server writes it again when the models change (model-changes.ts),
+    // as its own user by then; opencode's user still may not.
+    await chown(dirname(SYSTEM_CONFIG), users.service, users.service)
+    await writeSettings(options)
     env.XDG_CONFIG_HOME = READONLY_CONFIG_HOME
   } else {
-    const file = join(dirs.state, "opencode.json")
-    await atomicWrite(file, text, 0o600)
-    env.OPENCODE_CONFIG = file
+    env.OPENCODE_CONFIG = await writeSettings(options)
     if (options.env.NODE_ENV !== "test")
       options.logger.warn("single_user", {
         message:
@@ -152,7 +152,26 @@ export async function prepare(options: {
   return env
 }
 
-async function atomicWrite(file: string, text: string, mode: number) {
+/**
+ * Writes opencode's config, and answers where. opencode watches the file: one
+ * written while it runs is taken up within a second, and running turns,
+ * commands and permission prompts go on (its own reload route,
+ * `POST /api/location/reload`, would cancel the prompts).
+ */
+export async function writeSettings(options: {
+  layout: Layout
+  settings: Record<string, unknown>
+  users?: { agent: number; service: number }
+}): Promise<string> {
+  const text = `${JSON.stringify(options.settings, null, 2)}\n`
+  const file = options.users
+    ? SYSTEM_CONFIG
+    : join(options.layout.state, "opencode.json")
+  await atomicWrite(file, text, options.users ? 0o644 : 0o600)
+  return file
+}
+
+export async function atomicWrite(file: string, text: string, mode: number) {
   const temporary = `${file}.${process.pid}.tmp`
   await mkdir(join(file, ".."), { recursive: true })
   await writeFile(temporary, text, { mode })

@@ -57,6 +57,8 @@ export interface FakeOptions {
   noTools?: string[]
   /** Every completion answers this status (402: out of credit). */
   status?: number
+  /** Models whose completions answer 404, as for one it does not have. */
+  unknown?: string[]
   /** A model's completions answer 429 this many times first. */
   busy?: Record<string, number>
   /** When set, a request without `Bearer <key>` gets a 401. */
@@ -232,6 +234,11 @@ export const startFakeGateway = async (
     }
     const id = `chatcmpl-${++n}`
     const model = String(body.model ?? models[0])
+    if (options.unknown?.includes(model)) {
+      res.writeHead(404, { "content-type": "application/json" })
+      res.end(JSON.stringify({ error: { message: "no such model" } }))
+      return
+    }
     const left = options.busy?.[model] ?? 0
     if (left > 0) options.busy![model] = left - 1
     const p: Plan = options.status

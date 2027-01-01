@@ -90,7 +90,7 @@ export type BackendOptions = {
   gateway?: Map<string, GatewayState>
   /** How callers' model ids map to opencode's (one gateway by default). */
   ids?: ModelIds
-  /** The models worked out at start; opencode's own list without it. */
+  /** The models sessions may use, as they are now; opencode's own list without it. */
   catalogue?: Pick<Catalogue, "models" | "notes">
   workspaces: Workspaces
   environments: Environments
@@ -139,6 +139,8 @@ const PROXY_WORDS =
 function gatewayProblem(message: OcMessage | undefined): string | null {
   const error = message?.error
   if (!error?.type?.startsWith("provider.")) return null
+  if (error.type === "provider.no-route")
+    return "The session's model is not in this service's list (any more). The conversation is kept: choose another model from list_models, with send_message's model or run_command /model."
   const named = PROXY_WORDS.exec(error.message ?? "")?.[1]
   const status =
     error.status ?? (error.type === "provider.auth" ? 401 : undefined)

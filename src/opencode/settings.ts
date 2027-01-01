@@ -1,6 +1,6 @@
 /**
- * opencode's configuration, written by this server at every start and
- * read-only to opencode's user (`/etc/opencode/opencode.json`, opencode's
+ * opencode's configuration, written by this server at every start (and when
+ * the models change while it runs, model-changes.ts) and read-only to opencode's user (`/etc/opencode/opencode.json`, opencode's
  * system config, which wins over every other place; or, when not started
  * as root, a file named by OPENCODE_CONFIG). A repository's own
  * opencode.json is not read at all (OPENCODE_DISABLE_PROJECT_CONFIG), so

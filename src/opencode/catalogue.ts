@@ -56,12 +56,13 @@ export type CatalogueModel = {
 
 export type Catalogue = {
   models: CatalogueModel[]
-  /** What was left out, and why, in a line each. */
-  notes: string[]
+  /** What is worth saying of them, and of what was left out, a line each. */
+  readonly notes: string[]
+  /** Of those, what was found at start: left out, and why. */
+  found: string[]
   /**
    * Left out because they could not be tried. opencode's config has them all
-   * the same (it cannot be rewritten once the service runs), so one that
-   * passes later only has to move into `models`.
+   * the same, so one that passes later only has to move into `models`.
    */
   pending: CatalogueModel[]
   /** Tries the pending ones again, over hours; resolves when done with them. */
@@ -205,6 +206,98 @@ function infoOf(record: Record_ | undefined) {
   }
 }
 
+/** What a gateway says of a model in its record; null where it says nothing. */
+export type ModelInfo = ReturnType<typeof infoOf>
+
+/** A model as sessions get it, from what is known and what the owner set. */
+export function modelOf(
+  input: Pick<
+    CatalogueModel,
+    "id" | "gateway" | "model" | "providerID" | "source" | "probe"
+  > & { info: ModelInfo; limits?: Limits; price?: Price },
+): CatalogueModel {
+  const { info, limits: set, price, ...rest } = input
+  const limits = limitsOf(set, info)
+  return {
+    ...rest,
+    label: info.label ?? input.model,
+    context: limits.context,
+    output: limits.output,
+    contextFrom: limits.from,
+    tools: input.probe === "passed" ? true : info.tools,
+    vision: info.vision,
+    price: price ?? info.price,
+  }
+}
+
+/** The order models are listed in: by gateway, the named ones first. */
+export function byGateway(gateways: Gateway[]) {
+  const order = (m: CatalogueModel) =>
+    `${gateways.findIndex((g) => g.name === m.gateway)}:${m.source === "listed" ? 0 : 1}:${m.id}`
+  return (a: CatalogueModel, b: CatalogueModel) =>
+    order(a).localeCompare(order(b))
+}
+
+/** What is worth saying of these models, around what was found at start. */
+export function notesOn(models: CatalogueModel[], found: string[]): string[] {
+  const notes = [...found]
+  const small = models.filter((m) => m.contextFrom && m.context < SMALL_CONTEXT)
+  if (small.length)
+    notes.unshift(
+      `Small context for agent work (under 64k tokens; opencode's own prompt takes a good part of it): ${small.map((m) => `${m.id} (${m.context.toLocaleString("en-US")})`).join(", ")}.`,
+    )
+  const untried = models.filter((m) => m.probe === "inconclusive")
+  if (untried.length)
+    notes.push(
+      `Listed untried (no clear answer to the tool-call try, such as a model still loading): ${untried.map((m) => m.id).join(", ")}.`,
+    )
+  const guessed = models.filter((m) => !m.contextFrom)
+  if (guessed.length)
+    notes.push(
+      `No context known for ${guessed.map((m) => m.id).join(", ")}: opencode assumes ${DEFAULT_CONTEXT.toLocaleString("en-US")} tokens (MODEL_LIMITS sets it).`,
+    )
+  return notes
+}
+
+/** A model's own record, where the gateway serves one. */
+async function recordOf(
+  proxy: Pick<EgressProxy, "call">,
+  gateway: string,
+  model: string,
+): Promise<Record_ | undefined> {
+  try {
+    const { status, json } = await proxy.call(
+      gateway,
+      "GET",
+      `/models/${model}`,
+      { timeoutMs: RECORD_TIMEOUT_MS, maxBytes: 256 * 1024 },
+    )
+    if (status === 200 && isObject(json) && json.id === model)
+      return json as Record_
+  } catch {
+    // No record: what its list says has to do.
+  }
+  return undefined
+}
+
+/** A gateway's /models: its records, or the status it answered instead. */
+async function listOf(
+  proxy: Pick<EgressProxy, "call">,
+  gateway: string,
+): Promise<{ status: number; data: Record_[] | null }> {
+  const { status, json } = await proxy.call(gateway, "GET", "/models", {
+    timeoutMs: LIST_TIMEOUT_MS,
+    maxBytes: 4 * 1024 * 1024,
+  })
+  return {
+    status,
+    data:
+      status === 200 && isObject(json) && Array.isArray(json.data)
+        ? (json.data as Record_[]).filter(isObject)
+        : null,
+  }
+}
+
 /** At most `atOnce` of a kind of work at once. */
 function limiter(atOnce: number) {
   let running = 0
@@ -332,16 +425,7 @@ export async function buildCatalogue(input: {
 
       if (gateway.discover) {
         try {
-          const { status, json } = await input.proxy.call(
-            gateway.name,
-            "GET",
-            "/models",
-            { timeoutMs: LIST_TIMEOUT_MS, maxBytes: 4 * 1024 * 1024 },
-          )
-          const data =
-            status === 200 && isObject(json) && Array.isArray(json.data)
-              ? (json.data as Record_[]).filter(isObject)
-              : null
+          const { status, data } = await listOf(input.proxy, gateway.name)
           if (!data)
             notes.push(
               `${gateway.name}: its model list could not be read (${status}); only the models named in its list are offered.`,
@@ -373,19 +457,7 @@ export async function buildCatalogue(input: {
       // The listed models' own records, where the gateway has them.
       await eachLimited(listed, async (model) => {
         const candidate = candidates.get(model)!
-        if (candidate.record) return
-        try {
-          const { status, json } = await input.proxy.call(
-            gateway.name,
-            "GET",
-            `/models/${model}`,
-            { timeoutMs: RECORD_TIMEOUT_MS, maxBytes: 256 * 1024 },
-          )
-          if (status === 200 && isObject(json) && json.id === model)
-            candidate.record = json as Record_
-        } catch {
-          // No record: the model is offered as its list names it.
-        }
+        candidate.record ??= await recordOf(input.proxy, gateway.name, model)
       })
 
       /** A probe, made again after a 429 while the start allows it. */
@@ -474,45 +546,27 @@ export async function buildCatalogue(input: {
               `${id} (DEFAULT_MODEL): ${gateway.name} does not mark it for tool use; it is offered all the same.`,
             )
         }
-        const limits = limitsOf(input.limits?.[id], info)
-        into.push({
-          id,
-          gateway: gateway.name,
-          model,
-          providerID: providerOf(gateway, index),
-          label: info.label ?? model,
-          context: limits.context,
-          output: limits.output,
-          contextFrom: limits.from,
-          tools: probe === "passed" ? true : info.tools,
-          vision: info.vision,
-          price: input.prices[id] ?? info.price,
-          source: c.source,
-          probe,
-        })
+        into.push(
+          modelOf({
+            id,
+            gateway: gateway.name,
+            model,
+            providerID: providerOf(gateway, index),
+            source: c.source,
+            probe,
+            info,
+            limits: input.limits?.[id],
+            price: input.prices[id],
+          }),
+        )
       })
     }),
   )
 
-  const order = (m: CatalogueModel) =>
-    `${input.gateways.findIndex((g) => g.name === m.gateway)}:${m.source === "listed" ? 0 : 1}:${m.id}`
-  models.sort((a, b) => order(a).localeCompare(order(b)))
-  const small = models.filter((m) => m.contextFrom && m.context < SMALL_CONTEXT)
-  if (small.length)
-    notes.unshift(
-      `Small context for agent work (under 64k tokens; opencode's own prompt takes a good part of it): ${small.map((m) => `${m.id} (${m.context.toLocaleString("en-US")})`).join(", ")}.`,
-    )
-  const untried = models.filter((m) => m.probe === "inconclusive")
-  if (untried.length)
-    notes.push(
-      `Listed untried (no clear answer to the tool-call try, such as a model still loading): ${untried.map((m) => m.id).join(", ")}.`,
-    )
-  const guessed = models.filter((m) => !m.contextFrom)
-  if (guessed.length)
-    notes.push(
-      `No context known for ${guessed.map((m) => m.id).join(", ")}: opencode assumes ${DEFAULT_CONTEXT.toLocaleString("en-US")} tokens (MODEL_LIMITS sets it).`,
-    )
-  for (const note of notes) input.logger.info("catalogue", { note })
+  const order = byGateway(input.gateways)
+  models.sort(order)
+  for (const note of notesOn(models, notes))
+    input.logger.info("catalogue", { note })
   input.logger.info("catalogue_ready", { models: models.length })
   /** A model that passed, or did not, is no longer pending. */
   async function again(model: CatalogueModel): Promise<void> {
@@ -530,7 +584,7 @@ export async function buildCatalogue(input: {
     } else {
       notes.splice(left, 1)
       models.push({ ...model, tools: true, probe: "passed" })
-      models.sort((a, b) => order(a).localeCompare(order(b)))
+      models.sort(order)
     }
     input.logger.info("catalogue_tried_later", {
       model: model.id,
@@ -552,8 +606,22 @@ export async function buildCatalogue(input: {
       )
   }
 
-  return { models, notes, pending, retry }
+  return {
+    models,
+    get notes() {
+      return notesOn(models, notes)
+    },
+    found: notes,
+    pending,
+    retry,
+  }
 }
+
+type Tried =
+  | "passed"
+  | "failed"
+  | "inconclusive"
+  | { refused: number; retryAfter?: number | null }
 
 /**
  * One tiny tool call (at most PROBE_MAX_TOKENS out): does the model route,
@@ -565,12 +633,16 @@ export async function probeModel(
   proxy: Pick<EgressProxy, "call">,
   gateway: string,
   model: string,
-): Promise<
-  | "passed"
-  | "failed"
-  | "inconclusive"
-  | { refused: number; retryAfter?: number | null }
-> {
+): Promise<Tried> {
+  return (await tryModel(proxy, gateway, model)).tried
+}
+
+/** The probe, with the status the gateway answered (null: no answer). */
+async function tryModel(
+  proxy: Pick<EgressProxy, "call">,
+  gateway: string,
+  model: string,
+): Promise<{ tried: Tried; status: number | null }> {
   try {
     const { status, json, retryAfter } = await proxy.call(
       gateway,
@@ -597,9 +669,10 @@ export async function probeModel(
       },
     )
     if ([401, 402, 403, 429].includes(status))
-      return { refused: status, retryAfter }
-    if (status >= 500 || status === 408) return "inconclusive"
-    if (status !== 200) return "failed"
+      return { tried: { refused: status, retryAfter }, status }
+    if (status >= 500 || status === 408)
+      return { tried: "inconclusive", status }
+    if (status !== 200) return { tried: "failed", status }
     const choice = (
       json as {
         choices?: {
@@ -608,9 +681,42 @@ export async function probeModel(
         }[]
       }
     )?.choices?.[0]
-    if ((choice?.message?.tool_calls?.length ?? 0) > 0) return "passed"
-    return choice?.finish_reason === "length" ? "inconclusive" : "failed"
+    if ((choice?.message?.tool_calls?.length ?? 0) > 0)
+      return { tried: "passed", status }
+    return {
+      tried: choice?.finish_reason === "length" ? "inconclusive" : "failed",
+      status,
+    }
   } catch {
-    return "inconclusive"
+    return { tried: "inconclusive", status: null }
   }
+}
+
+/**
+ * One model looked up at its gateway (its record, else its entry in the
+ * gateway's list) and tried with the probe, whatever PROBE_MODELS says: for
+ * a model added while the service runs (model-changes.ts).
+ */
+export async function inspectModel(
+  proxy: Pick<EgressProxy, "call">,
+  gateway: string,
+  model: string,
+): Promise<{
+  /** Whether the gateway's record or list has it (some list only a part). */
+  listed: boolean
+  info: ModelInfo
+  tried: Tried
+  status: number | null
+}> {
+  const [record, probe] = await Promise.all([
+    recordOf(proxy, gateway, model).then(
+      async (own) =>
+        own ??
+        (await listOf(proxy, gateway).catch(() => null))?.data?.find(
+          (m) => m.id === model,
+        ),
+    ),
+    tryModel(proxy, gateway, model),
+  ])
+  return { listed: record !== undefined, info: infoOf(record), ...probe }
 }
