@@ -11,7 +11,7 @@ Kaperkunde's extension) through
 [`@kaperkunde/agent-sessions`](https://github.com/kaperkunde/common-public/tree/main/packages/agent-sessions):
 this repository implements its `SessionBackend` over opencode (`src/backend.ts`),
 and the package serves the MCP tools and the plain-HTTP door, and checks the
-backend in the tests (`describeBackend`, `describeProfile("self_hosted")`).
+backend in the tests (`describeBackend`, and its `self_hosted` profile).
 
 ## How it is built
 
@@ -32,6 +32,7 @@ PCP ──MCP──▶ :8080 this server (uid 10001)
                                   /v1/…  → the main gateway, its key
                                   /g/<name>/v1/… → a second one, its own key
                                   /pcp/mcp → PCP's MCP server, its token
+                                  /session/mcp → the sessions' own tools, answered here
 ```
 
 ## Tools
@@ -81,7 +82,7 @@ Each checked against opencode 2.7.0 and a fake gateway (`test/live`).
 | several sessions               | one opencode, many sessions at once                                                                                                                                                                                                                                                 | native      |
 | start, workspaces              | clone (git, once per repository) → `POST /api/worktree` (runs the project's setup script) → a branch `ocs/<name>` → `POST /api/session` in it → the task                                                                                                                            | emulated    |
 | environments                   | workspace templates kept by this server: a setup script and a toolchain check; network is the container's                                                                                                                                                                           | emulated    |
-| extra repositories             | refused for now                                                                                                                                                                                                                                                                     | unsupported |
+| no repository, more of them    | an empty folder per session under `/data/workspaces/sessions`; the session adds what it needs with a tool of its own (below), `extra_repos` does the same at the start                                                                                                              | emulated    |
 | connectors                     | not chosen per session; with `PCP_MCP_URL` and `PCP_MCP_TOKEN` every session has PCP's tools (below)                                                                                                                                                                                | unsupported |
 
 ## Setup
@@ -117,6 +118,39 @@ one.) The variables:
 | `PCP_MCP_TOKEN`          | The token for it, a secret. Only the proxy sends it. PCP fills in both once you give the service access (below).         |
 | `WORKSPACE_REPO`         | `owner/name`, cloned at start.                                                                                           |
 | `MCP_AUTH_TOKEN`         | PCP makes it. `MCP_ALLOWED_HOSTS` only off loopback.                                                                     |
+
+### Repositories a session adds itself
+
+`start_session` needs no `repo`. Without one the session starts at once in an
+empty folder of its own, and can talk, search and use PCP's tools. opencode's
+MCP server `session` (`src/session-tools.ts`, served by this server on the
+loopback proxy) gives every session two tools:
+
+- `session_add_repository` (`repo`, and if wanted `branch` and
+  `environment_id`): a git worktree in the session's folder, on a branch
+  `ocs/<name>`, by the same steps as a start's: the clone, the environment's
+  setup script, its toolchain check. Once for each repository. What fails is
+  the tool's answer, and the session goes on.
+- `session_list_environments`.
+
+Without `branch` it is the repository's default branch. Without
+`environment_id` it is the environment the session was started in (when it
+started without a repository), else the one the repository last had in another
+session, else `default`. An environment's setup script runs in each repository
+added, not in the empty folder.
+
+The session's working directory stays as it is (checked with opencode 2.7.0):
+search, reading and editing reach into the worktrees unasked, and opencode
+loads a repository's `AGENTS.md` at the first file read there. A session that
+started on a repository has its added ones in `sessions/<session id>`, outside
+its directory: it gets a rule of its own that lets it in there, and the tool's
+answer tells it to read their instructions, which opencode does not load there.
+
+The session is the one opencode names in the call, never an argument; a
+subagent adds to its main session, and a side question cannot. `get_session`
+and `list_sessions` show what was added. In `ask` mode `session_add_repository`
+asks first. Nothing here deletes a session (archiving can be undone), so its
+folder and worktrees stay, as a start's worktree does.
 
 ### PCP's tools in sessions
 
@@ -311,7 +345,7 @@ pnpm lint && pnpm format:check && pnpm typecheck && pnpm test && pnpm build
 ```
 
 `test/contract.test.ts` runs the package's conformance suite
-(`describeBackend`, `describeProfile("self_hosted")`) against a fake opencode;
+(`describeBackend`, and the `self_hosted` profile) against a fake opencode;
 `test/live` runs every flow against the real binary and a fake
 OpenAI-compatible gateway (`test/fake-openai.ts`). Nothing reaches a real
 model. Set `OCS_LIVE_CLONE=0` to skip the one test that clones from GitHub.

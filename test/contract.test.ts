@@ -2,7 +2,14 @@ import { mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { afterAll, beforeAll } from "vitest"
+import { afterAll, beforeAll, expect, it } from "vitest"
+
+import {
+  CAPABILITIES,
+  PROVIDERS,
+  capabilitiesOf,
+  type Capability,
+} from "@kaperkunde/agent-sessions"
 
 import { opencodeBackend } from "../src/backend.ts"
 import { Environments } from "../src/environments.ts"
@@ -10,7 +17,6 @@ import { OpencodeClient } from "../src/opencode/client.ts"
 import { Workspaces } from "../src/workspaces.ts"
 import {
   describeBackend,
-  describeProfile,
   type Harness,
   type Sent,
 } from "@kaperkunde/agent-sessions/conformance"
@@ -21,7 +27,7 @@ import { startFakeOpencode, type FakeOpencode } from "./fake-opencode.ts"
  * suite every Agent Sessions provider passes), against the fake opencode:
  * staging is what a session would write into opencode's own messages,
  * permissions and forms. Then the provider profile: the capabilities this
- * backend serves are those its PROVIDERS entry (self_hosted) says.
+ * backend serves against its PROVIDERS entry (self_hosted).
  */
 
 let fake: FakeOpencode
@@ -183,4 +189,14 @@ function harness(): Harness {
 }
 
 describeBackend("opencode (fake server)", harness)
-describeProfile("self_hosted", () => harness().backend)
+
+// As describeProfile does, but for what this backend has before its entry in
+// PROVIDERS says so: then this is describeProfile("self_hosted", …) again.
+const AHEAD: Capability[] = ["optional_repo"]
+it("has the capabilities its entry in PROVIDERS says, and those it is ahead by", () => {
+  const profile = PROVIDERS.find((p) => p.kind === "self_hosted")!
+  const expected = new Set([...profile.capabilities, ...AHEAD])
+  expect(capabilitiesOf(harness().backend)).toEqual(
+    CAPABILITIES.filter((c) => expected.has(c)),
+  )
+})

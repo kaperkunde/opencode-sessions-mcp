@@ -6,7 +6,6 @@ import {
   MAX_ITEM_CHARS,
   MAX_MESSAGE_CHARS,
   MODEL_ID,
-  NotFound,
   Refusal,
   clean,
   markStarted,
@@ -34,14 +33,14 @@ import {
 } from "@kaperkunde/agent-sessions"
 
 import type { Environments } from "./environments.ts"
-import {
-  OpencodeError,
-  type OcForm,
-  type OcMessage,
-  type OcPermission,
-  type OcModelRef,
-  type OcSession,
-  type OpencodeClient,
+import { call } from "./opencode/call.ts"
+import type {
+  OcForm,
+  OcMessage,
+  OcPermission,
+  OcModelRef,
+  OcSession,
+  OpencodeClient,
 } from "./opencode/client.ts"
 import { ModelIds } from "./models.ts"
 import {
@@ -50,12 +49,19 @@ import {
   type CatalogueModel,
 } from "./opencode/catalogue.ts"
 import { budgetOf, refusalText, type GatewayState } from "./opencode/proxy.ts"
+import {
+  ours,
+  Repositories,
+  reposOf,
+  type OurMetadata,
+} from "./repositories.ts"
 import type { Workspaces } from "./workspaces.ts"
 
 /**
  * The SessionBackend over opencode's v2 HTTP API: one opencode server in
  * this container, many sessions, each in a git worktree of its own under
- * the workspace volume. Everything opencode says is untrusted text; what
+ * the workspace volume (or a folder, when it starts without a repository;
+ * repositories.ts). Everything opencode says is untrusted text; what
  * is answered is cut as the shared rules have it (never reasoning, tool
  * inputs or tool results, but for a prompt's input).
  *
@@ -88,6 +94,8 @@ export type BackendOptions = {
   catalogue?: Pick<Catalogue, "models" | "notes">
   workspaces: Workspaces
   environments: Environments
+  /** The one the sessions' own tools use too; made here without it. */
+  repositories?: Repositories
   now?: () => number
   sleep?: (ms: number) => Promise<void>
   /** How long compact_session waits to see the compaction done. */
@@ -96,21 +104,8 @@ export type BackendOptions = {
   pollMs?: number
 }
 
-/** Ours, kept on each session we start (opencode keeps it opaque). */
-type OurMetadata = {
-  repo?: string
-  branch?: string
-  work_branch?: string
-  environment_id?: string
-}
-
 const iso = (ms: number | undefined) =>
   ms === undefined ? null : new Date(ms).toISOString()
-
-function ours(session: OcSession): OurMetadata {
-  const value = session.metadata?.ocs
-  return value && typeof value === "object" ? (value as OurMetadata) : {}
-}
 
 function textOf(message: OcMessage): string {
   return (message.content ?? [])
@@ -304,6 +299,8 @@ export const HARNESS_TOOLS = [
 
 export function opencodeBackend(options: BackendOptions): SessionBackend {
   const { client, workspaces, environments } = options
+  const repositories =
+    options.repositories ?? new Repositories(client, workspaces, environments)
   const now = options.now ?? Date.now
   const sleep =
     options.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)))
@@ -325,30 +322,6 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
       : undefined
     if (!gateway || !refusal || now() - refusal.at > 120_000) return null
     return `${refusalText(gateway.name, refusal.status)} opencode may be trying again${refusal.retryAfter !== null ? ` (the gateway asked for ${refusal.retryAfter} s)` : ""}.`
-  }
-
-  /** opencode's failures, in words a caller can act on. */
-  async function call<T>(what: () => Promise<T>): Promise<T> {
-    try {
-      return await what()
-    } catch (error) {
-      if (error instanceof OpencodeError) {
-        if (error.status === 404)
-          throw new NotFound("No such session (or it is gone).")
-        if (error.status === 400 || error.status === 409)
-          throw new Refusal(
-            `opencode refused it: ${error.message.slice(0, 300)}`,
-          )
-        throw new BackendFailure(
-          `opencode failed (${error.status}). Try again; if it goes on, check the service's logs in PCP.`,
-        )
-      }
-      if (error instanceof Refusal || error instanceof BackendFailure)
-        throw error
-      throw new BackendFailure(
-        "opencode did not answer. The service may be starting; try again in a moment.",
-      )
-    }
   }
 
   async function pendingPermission(
@@ -431,14 +404,14 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
   }
 
   function sessionOf(s: OcSession): Session {
-    const meta = ours(s)
+    const repos = reposOf(ours(s))
     return {
       id: s.id,
       title: s.title ?? "",
       status: s.time.archived ? "archived" : "active",
       updated_at: iso(s.time.updated),
-      repo: meta.repo ?? null,
-      repos: meta.repo ? [meta.repo] : [],
+      repo: repos[0] ?? null,
+      repos,
     }
   }
 
@@ -526,8 +499,8 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
 
   const backend: SessionBackend = {
     provider,
-    limits: { extra_repos: 0 },
     notes: NOTES,
+    optionalRepo: true,
 
     sessionId(value) {
       const id = value.trim()
@@ -566,7 +539,7 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
           environment_id: meta.environment_id ?? null,
           environment_kind: meta.environment_id ? "opencode_workspace" : null,
           created_at: iso(session.time.created),
-          branch: meta.work_branch ?? null,
+          branch: meta.work_branch ?? meta.added?.[0]?.work_branch ?? null,
           model: modelName(session.model),
           summary: null,
           summary_as_of: null,
@@ -663,31 +636,37 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
     },
 
     async start(spec) {
-      const main = spec.repos[0]!
-      if (spec.repos.length > 1)
-        throw new Refusal(
-          "extra_repos is not supported by this provider yet: start it on one repository.",
-        )
+      const [main, ...extra] = spec.repos
       const environment = await environments.get(spec.environmentId)
-      const prepared = await call(() =>
-        workspaces.prepare({
-          repo: main.repo,
-          branch: main.branch ?? "main",
-          setupScript: environment.setupScript,
-          toolchain: environment.toolchain,
-        }),
-      )
+      const branch = main?.branch ?? "main"
+      const workspace = main
+        ? await call(() =>
+            workspaces.prepare({
+              repo: main.repo,
+              branch,
+              setupScript: environment.setupScript,
+              toolchain: environment.toolchain,
+            }),
+          )
+        : null
+      // Without a repository, an empty folder: the session adds its own.
+      const directory =
+        workspace?.directory ?? (await call(() => workspaces.emptyFolder()))
       let session: OcSession
       try {
         session = await client.createSession({
           title: spec.title,
-          location: { directory: prepared.directory },
+          location: { directory },
           ...(spec.model ? { model: ids.toRef(spec.model) } : {}),
           metadata: {
             ocs: {
-              repo: main.repo,
-              branch: main.branch ?? "main",
-              work_branch: prepared.workBranch,
+              ...(main && workspace
+                ? {
+                    repo: main.repo,
+                    branch,
+                    work_branch: workspace.workBranch,
+                  }
+                : {}),
               environment_id: environment.id,
             } satisfies OurMetadata,
           },
@@ -700,6 +679,19 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
           null,
         )
       }
+      // One that cannot be added does not stop the start: it is in the note.
+      const repos = main ? [main.repo] : []
+      const extraNotes: string[] = []
+      for (const { repo, branch } of extra)
+        try {
+          const { note } = await repositories.add(session.id, { repo, branch })
+          repos.push(repo)
+          if (note) extraNotes.push(`${repo}: ${note}`)
+        } catch (error) {
+          extraNotes.push(
+            `${repo} was not added: ${error instanceof Error ? error.message : "it failed"}`,
+          )
+        }
       try {
         await client.prompt(session.id, spec.task, "steer")
       } catch {
@@ -714,7 +706,11 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
         spec.connectors
           ? "Connectors are not given to self-hosted sessions yet: it has its own tools only."
           : null,
-        prepared.note,
+        !main && environment.setupScript
+          ? "Its environment's setup script runs when it adds a repository."
+          : null,
+        workspace?.note,
+        ...extraNotes,
       ].filter(Boolean)
       return {
         sessionId: session.id,
@@ -722,7 +718,7 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
         title: session.title ?? spec.title,
         environmentId: environment.id,
         launchId: null,
-        repos: [main.repo],
+        repos,
         connectors: [],
         listed: true,
         note: notes.length ? notes.join(" ") : null,
@@ -994,7 +990,7 @@ export function opencodeBackend(options: BackendOptions): SessionBackend {
 /** Where opencode differs, said in the tools' own descriptions. */
 export const NOTES: SessionBackend["notes"] = {
   start_session:
-    "Self-hosted: the repository is cloned into the service's workspace volume and the session works in a git worktree of its own, on a branch ocs/<name>; an environment's setup script runs there first. It has no connectors.",
+    "Self-hosted: the repository is cloned into the service's workspace volume and the session works in a git worktree of its own, on a branch ocs/<name>; an environment's setup script runs there first. Started without a repository, it works in an empty folder and adds the repositories it turns out to need itself: no need to ask which. It has no connectors.",
   send_message:
     "priority next steers: the message reaches the agent before its next model call; later queues it after the current work.",
   compact_session: "opencode's compaction takes no instructions.",

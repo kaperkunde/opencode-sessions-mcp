@@ -16,6 +16,8 @@ import { startEgressProxy } from "./opencode/proxy.ts"
 import { opencodeSettings } from "./opencode/settings.ts"
 import { createLogger } from "./log.ts"
 import { ModelIds, providerOf } from "./models.ts"
+import { Repositories } from "./repositories.ts"
+import { sessionToolsHandler } from "./session-tools.ts"
 import { Workspaces } from "./workspaces.ts"
 
 /**
@@ -54,9 +56,17 @@ const dirs = layout(config.dataDir)
 const users = isRoot()
   ? { agent: config.agentUid, service: config.serviceUid }
   : undefined
+// Set once opencode answers; opencode lists the tools before that.
+const late: { repositories?: Repositories } = {}
+const environments = new Environments(dirs.state)
 const proxy = await startEgressProxy({
   gateways: config.gateways,
   mcp: config.pcp,
+  sessionTools: sessionToolsHandler({
+    repositories: () => late.repositories,
+    environments,
+    logger,
+  }),
   logger,
 })
 const ids = new ModelIds(config.gateways)
@@ -81,6 +91,7 @@ const env = await prepare({
     models: [...catalogue.models, ...catalogue.pending],
     permissionMode: config.permissionMode,
     pcpUrl: proxy.mcpUrl,
+    sessionToolsUrl: proxy.sessionToolsUrl,
   }),
   users,
   env: process.env,
@@ -112,14 +123,16 @@ catalogue
 const client = new OpencodeClient(opencode.url, opencode.password)
 await waitReady(async () => (await client.defaultModel()) !== null, logger)
 
-const environments = new Environments(dirs.state)
 const workspaces = new Workspaces(client, dirs.workspaces, () =>
   workName(Date.now()),
 )
+const repositories = new Repositories(client, workspaces, environments)
+late.repositories = repositories
 const backend = opencodeBackend({
   client,
   workspaces,
   environments,
+  repositories,
   version: SERVER_VERSION,
   opencodeVersion: await client.version().catch(() => null),
   gateway: proxy.states,

@@ -39,6 +39,14 @@ export type OcSession = {
   title?: string
   metadata?: Record<string, unknown>
   location?: { directory: string }
+  /** Rules of its own, after the config's. */
+  permissions?: OcRule[]
+}
+
+export type OcRule = {
+  action: string
+  resource: string
+  effect: "allow" | "ask" | "deny"
 }
 
 export type OcPart =
@@ -201,9 +209,15 @@ export class OpencodeClient {
       let tag: string | undefined
       let message = `opencode answered ${response.status}`
       try {
-        const body = JSON.parse(text) as { _tag?: string; message?: string }
+        const body = JSON.parse(text) as {
+          _tag?: string
+          message?: string
+          /** Where a WorktreeError has its words (a setup script's failure). */
+          data?: { message?: string }
+        }
         tag = body._tag
-        if (typeof body.message === "string") message = body.message
+        const said = body.message ?? body.data?.message
+        if (typeof said === "string") message = said
       } catch {
         // Not JSON: the status says enough.
       }
@@ -255,7 +269,14 @@ export class OpencodeClient {
 
   updateSession(
     id: string,
-    body: { title?: string; archived?: boolean },
+    body: {
+      title?: string
+      archived?: boolean
+      /** Takes the place of all it had. */
+      metadata?: Record<string, unknown>
+      /** Rules of its own, after the config's; these take the place of all it had. */
+      permissions?: OcRule[]
+    },
   ): Promise<void> {
     return this.request("PATCH", `/api/session/${encodeURIComponent(id)}`, {
       body,
@@ -517,6 +538,8 @@ export class OpencodeClient {
     projectID: string
     name: string
     branch?: string
+    /** The folder to make it in; opencode's own place without it. */
+    directory?: string
   }): Promise<{ directory: string }> {
     return this.request("POST", "/api/worktree", { body, timeoutMs: 600_000 })
   }

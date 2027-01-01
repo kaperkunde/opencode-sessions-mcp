@@ -7,6 +7,7 @@ import {
 type AddressInfo = { port: number }
 import { Readable, type Transform } from "node:stream"
 
+import { sendWebResponse, toWebRequest } from "../http.ts"
 import type { Logger } from "../log.ts"
 import { USER_AGENT } from "../version.ts"
 import { jsonToolList, sseToolList } from "./tool-list.ts"
@@ -38,6 +39,9 @@ import { jsonToolList, sseToolList } from "./tool-list.ts"
  * changed on the way: a `tools/list` answer's schemas are made plain objects,
  * which some models require (tool-schema.ts).
  *
+ * The sessions' own tools (session-tools.ts) are on this loopback server too,
+ * at `/session/mcp`: answered here, they go nowhere.
+ *
  * A refusal (401, 402, 403, 429) is answered in this proxy's own words,
  * naming the gateway, so that the session and its caller read which
  * gateway refused and why, never the gateway's text.
@@ -65,6 +69,8 @@ const PASS_RESPONSE =
 
 /** The one path of the MCP route. */
 const MCP_PATH = "/pcp/mcp"
+/** The sessions' own tools, answered by this server itself. */
+const SESSION_TOOLS_PATH = "/session/mcp"
 const MCP_METHODS = new Set(["POST", "GET", "DELETE"])
 /** How long for PCP's answer to begin; a stream then lasts as long as it does. */
 const MCP_ANSWER_TIMEOUT_MS = 15 * 60_000
@@ -95,6 +101,8 @@ export type EgressProxy = {
   baseUrlOf(name: string): string
   /** The MCP server's address as opencode is told; undefined without one. */
   mcpUrl?: string
+  /** The sessions' own tools, as opencode is told; undefined without them. */
+  sessionToolsUrl?: string
   /** The main gateway's state. */
   state: GatewayState
   states: Map<string, GatewayState>
@@ -233,6 +241,8 @@ async function codeOf(response: Response): Promise<string | null> {
 export async function startEgressProxy(options: {
   gateways: ProxiedGateway[]
   mcp?: ProxiedMcp
+  /** Answers the sessions' own tools (session-tools.ts). */
+  sessionTools?: (request: Request) => Promise<Response>
   logger: Logger
 }): Promise<EgressProxy> {
   const gateways = options.gateways.map((g) => ({
@@ -352,6 +362,11 @@ export async function startEgressProxy(options: {
     const target = req.url ?? ""
     if (options.mcp && target === MCP_PATH)
       return forwardMcp(options.mcp, req, res)
+    if (options.sessionTools && target === SESSION_TOOLS_PATH)
+      return sendWebResponse(
+        res,
+        await options.sessionTools(toWebRequest(req, target)),
+      )
     const path = target.split("?")[0]!
     const routed = target.includes("..") ? null : routeOf(path)
     if (
@@ -524,6 +539,9 @@ export async function startEgressProxy(options: {
   return {
     baseUrl: `${origin}/v1`,
     mcpUrl: options.mcp ? `${origin}${MCP_PATH}` : undefined,
+    sessionToolsUrl: options.sessionTools
+      ? `${origin}${SESSION_TOOLS_PATH}`
+      : undefined,
     baseUrlOf: (name) =>
       name === gateways[0]!.name ? `${origin}/v1` : `${origin}/g/${name}/v1`,
     state: states.get(gateways[0]!.name)!,

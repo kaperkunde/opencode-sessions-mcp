@@ -5,28 +5,76 @@ import {
   Refusal,
   type Tool,
 } from "@kaperkunde/agent-sessions"
-import type { OpencodeClient } from "./opencode/client.ts"
+import { OpencodeError, type OpencodeClient } from "./opencode/client.ts"
 
 /**
  * Where a new session works: a clone of its repository under the
  * workspace volume (`<root>/repos/<owner>/<name>`, made once, fetched
  * after), and a git worktree of it per session, made by opencode (which
  * runs the environment's setup script in it), on a branch of its own
- * (`ocs/<name>`). Every command runs through opencode's own shell route,
+ * (`ocs/<name>`). A session that starts without a repository gets an empty
+ * folder (`<root>/sessions/<name>`), and the worktree of each repository it
+ * adds goes in there. Every command runs through opencode's own shell route,
  * as the agent's user, from checked fields quoted here: never a shell
  * string from anyone.
  */
 
 export type Prepared = {
   directory: string
+  /** The branch it started from: the one asked for, or the repository's default. */
+  branch: string
   workBranch: string
   /** What did not go as asked but did not stop it (a tool check). */
   note: string | null
 }
 
+export type Asked = {
+  repo: string
+  /** Left out: the repository's default branch. */
+  branch?: string
+  setupScript: string
+  toolchain?: Tool[]
+  /** The folder its worktree goes in; opencode's own place without it. */
+  folder?: string
+}
+
 /** One shell word, single-quoted. */
 export function quote(word: string): string {
   return `'${word.replace(/'/g, `'"'"'`)}'`
+}
+
+/** Why git could not get a repository, in plain words where it is known. */
+function gitProblem(repo: string, branch: string | undefined, output: string) {
+  if (
+    /could not read Username|Repository not found|Authentication failed|returned error: 40[134]/i.test(
+      output,
+    )
+  )
+    return `There is no repository ${repo} on GitHub that this service can read: check the name, and that it is public or that the service has access to it.`
+  if (
+    branch &&
+    /Remote branch .* not found|couldn't find remote ref/i.test(output)
+  )
+    return `${repo} has no branch ${branch}.`
+  return null
+}
+
+/**
+ * A setup script's failure, with what it said last. opencode took the
+ * worktree away again, and its own words start with the whole script.
+ */
+function setupProblem(error: unknown, script: string) {
+  const failed =
+    script !== "" &&
+    error instanceof OpencodeError &&
+    /^Command failed \(exit (\d+)\)/.exec(error.message)
+  if (!failed) return null
+  const said = error.message.slice(
+    error.message.indexOf(script) + script.length,
+  )
+  return new BackendFailure(
+    `The environment's setup script failed (exit ${failed[1]})${said.replace(/^:/, "").trimEnd().split("\n").slice(-3).join(" | ").slice(-400).replace(/^ */, ": ")}`,
+  )
 }
 
 const CLONE_TIMEOUT_MS = 10 * 60_000
@@ -45,7 +93,13 @@ export class Workspaces {
     this.#name = name
   }
 
-  async #sh(command: string, cwd: string, timeoutMs: number, what: string) {
+  async #sh(
+    command: string,
+    cwd: string,
+    timeoutMs: number,
+    what: string,
+    plain?: (output: string) => string | null,
+  ) {
     const { exit, output } = await this.#client.runShell(
       command,
       cwd,
@@ -53,7 +107,8 @@ export class Workspaces {
     )
     if (exit !== 0)
       throw new BackendFailure(
-        `${what} failed${exit === null ? " (timed out)" : ` (exit ${exit})`}: ${output.trim().split("\n").slice(-3).join(" | ").slice(0, 400)}`,
+        plain?.(output) ??
+          `${what} failed${exit === null ? " (timed out)" : ` (exit ${exit})`}: ${output.trim().split("\n").slice(-3).join(" | ").slice(0, 400)}`,
       )
     return output
   }
@@ -77,6 +132,7 @@ export class Workspaces {
       this.#root,
       CLONE_TIMEOUT_MS,
       `Getting ${repo}${branch ? ` (${branch})` : ""}`,
+      (output) => gitProblem(repo, branch, output),
     )
     return checkout
   }
@@ -100,34 +156,67 @@ export class Workspaces {
     return next
   }
 
-  prepare(asked: {
-    repo: string
-    branch: string
-    setupScript: string
-    toolchain?: Tool[]
-  }): Promise<Prepared> {
-    if (!GITHUB_REPO.test(asked.repo) || !BRANCH.test(asked.branch))
+  prepare(asked: Asked): Promise<Prepared> {
+    if (
+      !GITHUB_REPO.test(asked.repo) ||
+      (asked.branch !== undefined && !BRANCH.test(asked.branch))
+    )
       throw new Refusal("repo is owner/name and branch a branch name.")
     return this.#locked(asked.repo, () => this.#prepare(asked))
   }
 
-  async #prepare(asked: {
-    repo: string
-    branch: string
-    setupScript: string
-    toolchain?: Tool[]
-  }): Promise<Prepared> {
+  /** Where a session's own repositories go: `<root>/sessions/<name>`. */
+  folderOf(name: string): string {
+    return `${this.#root}/sessions/${name}`
+  }
+
+  /** An empty folder for a session that starts without a repository. */
+  async emptyFolder(): Promise<string> {
+    const folder = this.folderOf(this.#name())
+    await this.#sh(
+      `mkdir -p ${quote(folder)}`,
+      this.#root,
+      CHECK_TIMEOUT_MS,
+      "Making the session's folder",
+    )
+    return folder
+  }
+
+  /** The branch a repository's owner made its default. */
+  async #defaultBranch(repo: string, checkout: string): Promise<string> {
+    const output = await this.#sh(
+      "git remote set-head origin --auto >/dev/null && git symbolic-ref --short refs/remotes/origin/HEAD",
+      checkout,
+      CHECK_TIMEOUT_MS,
+      `Finding the default branch of ${repo}`,
+    )
+    const branch = output.trim().replace(/^origin\//, "")
+    if (!BRANCH.test(branch))
+      throw new BackendFailure(
+        `The default branch of ${repo} could not be read: name a branch.`,
+      )
+    return branch
+  }
+
+  async #prepare(asked: Asked): Promise<Prepared> {
     const checkout = await this.#clone(asked.repo, asked.branch)
+    const branch =
+      asked.branch ?? (await this.#defaultBranch(asked.repo, checkout))
     const projectID = await this.#client.projectOf(checkout)
     await this.#client.updateProject(projectID, {
       commands: { start: asked.setupScript },
     })
     const work = this.#name()
-    const { directory } = await this.#client.createWorktree({
-      projectID,
-      name: work,
-      branch: `origin/${asked.branch}`,
-    })
+    const { directory } = await this.#client
+      .createWorktree({
+        projectID,
+        name: asked.folder ? asked.repo.split("/")[1]! : work,
+        branch: `origin/${branch}`,
+        ...(asked.folder ? { directory: asked.folder } : {}),
+      })
+      .catch((error: unknown) => {
+        throw setupProblem(error, asked.setupScript) ?? error
+      })
     const workBranch = `ocs/${work}`
     await this.#sh(
       `git switch --quiet -c ${quote(workBranch)}`,
@@ -147,6 +236,7 @@ export class Workspaces {
     }
     return {
       directory,
+      branch,
       workBranch,
       note: failed.length
         ? `Its environment's toolchain check did not find: ${failed.join(", ")}.`
