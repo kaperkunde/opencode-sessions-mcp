@@ -314,7 +314,7 @@ describe("a probe answered 429", () => {
       await p.close()
       await g.close()
     }
-    return { ...catalogue, waits, close, g }
+    return Object.assign(catalogue, { waits, close, g })
   }
   const ids = (models: { id: string }[]) => models.map((m) => m.id)
 

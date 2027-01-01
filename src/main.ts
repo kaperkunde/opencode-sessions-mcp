@@ -10,11 +10,14 @@ import {
   prepare,
   startOpencode,
   waitReady,
+  writeSettings,
 } from "./opencode/process.ts"
-import { buildCatalogue } from "./opencode/catalogue.ts"
+import { buildCatalogue, type CatalogueModel } from "./opencode/catalogue.ts"
 import { startEgressProxy } from "./opencode/proxy.ts"
 import { opencodeSettings } from "./opencode/settings.ts"
 import { createLogger } from "./log.ts"
+import { ModelChanges } from "./model-changes.ts"
+import { modelTools } from "./model-tools.ts"
 import { ModelIds, providerOf } from "./models.ts"
 import { Repositories } from "./repositories.ts"
 import { sessionToolsHandler } from "./session-tools.ts"
@@ -79,20 +82,33 @@ const catalogue = await buildCatalogue({
   proxy,
   logger,
 })
-const env = await prepare({
-  layout: dirs,
-  settings: opencodeSettings({
+// What the owner changed with the tools, over the variables' catalogue.
+const changes = new ModelChanges({
+  gateways: config.gateways,
+  defaultModel: config.defaultModel,
+  prices: config.prices,
+  limits: config.limits,
+  catalogue,
+  proxy,
+  stateDir: dirs.state,
+  logger,
+})
+const settings = (models: CatalogueModel[], defaultModel: string) =>
+  opencodeSettings({
     providers: config.gateways.map((g, i) => ({
       providerID: providerOf(g, i),
       name: g.name,
       baseUrl: proxy.baseUrlOf(g.name),
     })),
-    defaultModel: ids.toRef(config.defaultModel),
-    models: [...catalogue.models, ...catalogue.pending],
+    defaultModel: ids.toRef(defaultModel),
+    models,
     permissionMode: config.permissionMode,
     pcpUrl: proxy.mcpUrl,
     sessionToolsUrl: proxy.sessionToolsUrl,
-  }),
+  })
+const env = await prepare({
+  layout: dirs,
+  settings: settings(changes.configured, changes.defaultModel),
   users,
   env: process.env,
   logger,
@@ -122,6 +138,16 @@ catalogue
 
 const client = new OpencodeClient(opencode.url, opencode.password)
 await waitReady(async () => (await client.defaultModel()) !== null, logger)
+changes.connect({
+  client,
+  write: async (models, defaultModel) => {
+    await writeSettings({
+      layout: dirs,
+      settings: settings(models, defaultModel),
+      users,
+    })
+  },
+})
 
 const workspaces = new Workspaces(client, dirs.workspaces, () =>
   workName(Date.now()),
@@ -137,7 +163,7 @@ const backend = opencodeBackend({
   opencodeVersion: await client.version().catch(() => null),
   gateway: proxy.states,
   ids,
-  catalogue,
+  catalogue: changes,
 })
 
 if (config.workspaceRepo) {
@@ -154,6 +180,7 @@ const server = createMcpHttpServer(
   {
     backend,
     healthy: async () => (await client.defaultModel()) !== null,
+    extraTools: modelTools(changes),
   },
   logger,
 )

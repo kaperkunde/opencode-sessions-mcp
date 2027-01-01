@@ -10,6 +10,7 @@ import { Readable } from "node:stream"
 import type { SessionBackend } from "@kaperkunde/agent-sessions"
 import { createHttpHandler } from "@kaperkunde/agent-sessions/http"
 import { createSessionsMcpServer } from "@kaperkunde/agent-sessions/mcp"
+import type { Tool } from "@kaperkunde/mcp"
 import { createMcpHandler } from "@modelcontextprotocol/server"
 
 import type { Config } from "./config.ts"
@@ -163,6 +164,8 @@ export function createMcpHttpServer(
     backend: SessionBackend
     /** Whether opencode answers (for /health). */
     healthy: () => Promise<boolean>
+    /** This service's own tools, after the shared ones (model-tools.ts). */
+    extraTools?: Tool[]
   },
   logger: Logger,
 ): Server {
@@ -175,6 +178,9 @@ export function createMcpHttpServer(
         answered,
         name: SERVER_NAME,
         report,
+        // Only behind the token: without one, a session's shell reaches
+        // this port too, and its agent may not change the models.
+        extraTools: config.authToken ? deps.extraTools : undefined,
       }),
     {
       legacy: "stateless",

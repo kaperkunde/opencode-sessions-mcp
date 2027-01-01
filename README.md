@@ -37,8 +37,8 @@ PCP ──MCP──▶ :8080 this server (uid 10001)
 
 ## Tools
 
-20 tools: 9 read, 10 write, 1 destructive, the package's (named as every
-provider's). Where opencode differs, the tool's description says so
+25 tools: 9 read, 13 write, 3 destructive. 21 are the package's (named as every
+provider's), 4 this service's own, which change its models (below). Where opencode differs, the tool's description says so
 (the backend's `notes`).
 
 | Tool                                                                                 | Tier        |
@@ -52,9 +52,12 @@ provider's). Where opencode differs, the tool's description says so
 | `start_session` (with `model`), `create_environment`                                 | Write       |
 | `archive_session`, `unarchive_session`, `rename_session`                             | Write       |
 | `run_command` (`/compact`, `/model <id>`, opencode's own commands)                   | Destructive |
+| `add_model`, `set_default_model` (this service's own)                                | Write       |
+| `remove_model`, `reset_models` (this service's own)                                  | Destructive |
 
 The same operations are served as plain HTTP at `/api/sessions-v0/…` (the
-package's OpenAPI door, `openapi.yaml` in the package), behind the same token.
+package's OpenAPI door, `openapi.yaml` in the package), behind the same token,
+but for this service's own four, which are MCP tools only.
 The ACP door (`@kaperkunde/agent-sessions/acp`) speaks over standard input and
 output, so it is not served from this container; an ACP client runs it beside
 itself against this service.
@@ -213,6 +216,48 @@ in `list_models`'s note. The main gateway's models keep their ids as it names
 them; another gateway's carry its name in front, and the proxy sends each to
 its own gateway with its own key.
 
+### Changing the models while it runs
+
+`MODELS`, `DEFAULT_MODEL` and the other variables are read at start. To change
+the models without making the container again, which would stop every session
+(`src/model-changes.ts`, `src/model-tools.ts`):
+
+- `add_model` (`gateway`, `model`, and if wanted `limits` and `price`): a model
+  of a gateway that is set up. It is looked up (its record, else the gateway's
+  list) and tried with the same tiny tool call as `PROBE_MODELS`, whatever that
+  is set to. One the gateway does not take, or that calls no tool, is not
+  added. One that could not be tried (a 429, still loading) is added, and said
+  to be untried, only when the gateway lists it. Again for a model in the list,
+  it looks it up again and replaces its limits and price.
+- `remove_model` (`id`): also one that the variables name. Not the default.
+- `set_default_model` (`id`): for new sessions, and for running ones that never
+  chose a model (opencode asks for the default at each step).
+- `reset_models`: drops all of these changes.
+
+**Which wins.** The changes do, over the variables, for the same model and for
+the default: a removed model stays away though `MODELS` names it, until
+`add_model` or `reset_models` brings it back. What `add_model` was not given
+comes from `MODEL_LIMITS` and `PRICES`, then the gateway. `list_models`'s note
+says what was changed. `reset_models` is the way back to the variables alone.
+
+They are kept in `/data/state/models.json`, out of the agent's reach, and
+survive a restart and a new container on the same volume. A change whose
+gateway is no longer set up is kept but not used; without its default,
+`DEFAULT_MODEL` is used. No tool takes an address or a key.
+
+opencode watches its config file and takes a new one up within a second, while
+turns, commands and permission prompts go on (checked with 2.7.0; its
+`POST /api/location/reload` would cancel the prompts, so it is not used). A
+change counts once opencode shows it; else all is put back. A session that uses
+a removed model keeps its conversation: its next step fails, and it is
+`stalled` with a note to choose another.
+
+A session does not get these tools, and with `MCP_AUTH=off` they are not
+served at all, as its shell reaches this port too. If you give sessions access
+to PCP, do not let that token use this service's own tools there.
+
+### A gateway's refusals
+
 A gateway's refusal (401, 402 out of credit, 403, 429) is answered by the proxy
 in its own words, naming the gateway; a session that ends on one is `stalled`
 with that note, and one opencode is retrying shows it as `pending_note` while it
@@ -317,7 +362,8 @@ or `MODELS` so it is marked as tool-calling.
   once; this server reads it from opencode's output.
 - **Two users.** The container starts as root, writes opencode's config
   (`/etc/opencode/opencode.json`, opencode's system config), starts opencode as
-  uid 10002, and goes on as uid 10001. The agent's shell cannot read this
+  uid 10002, and goes on as uid 10001, which may write that config again when
+  the models change. The agent's shell cannot read this
   server's memory or environment, the config, or `/data/state`. Started without
   root it runs as one user and says so in its log.
 - **A repository cannot change the rules.** opencode reads no project config
